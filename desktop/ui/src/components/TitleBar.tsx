@@ -39,11 +39,11 @@ export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewM
       <div className="titlebar-left">
         {unreadCount > 0 && <span className="titlebar-unread-dot" title={`${unreadCount}`}>{unreadCount > 99 ? '99+' : unreadCount}</span>}
         {dndActive && (
-          <span className="titlebar-dnd" title={T.dndActive || 'DND'} style={{fontSize:'11px',color:'var(--text3)',display:'flex',alignItems:'center',gap:'2px',marginLeft:'4px'}}>
+          <span className="titlebar-dnd" title={T.dndActive || 'DND'} style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'2px',marginLeft:'4px'}}>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
           </span>
         )}
-        <span id="connStatus" style={{fontSize:'11px',color:'var(--text3)',display:'flex',alignItems:'center',gap:'4px'}}>
+        <span id="connStatus" style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'4px'}}>
           {connStatus.connected ? (
             <>
               <span className="status-dot on"></span>
@@ -65,7 +65,7 @@ export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewM
                 <path d="M5 12.86a10 10 0 0 1 5.17-2.86" />
                 <line x1="12" y1="20" x2="12.01" y2="20" />
               </svg>
-              <span style={{fontSize:'10px'}}>{T.offlineStatus}</span>
+              <span style={{fontSize:'0.7143rem'}}>{T.offlineStatus}</span>
             </span>
           )}
         </span>

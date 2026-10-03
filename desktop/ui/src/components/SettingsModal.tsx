@@ -139,7 +139,7 @@ export function SettingsModal({ app }: Props) {
               <div className="info-list">
                 <div className="info-row"><span className="info-label">URL</span><span className="info-value mono">{cfg?.server?.url || '—'}</span></div>
                 <div className="info-row"><span className="info-label">{T.username}</span><span className="info-value">{cfg?.server?.username || '—'}</span></div>
-                <div className="info-row"><span className="info-label">{T.name}</span><input type="text" placeholder="My Desktop" value={clientName} onChange={e => setClientName(e.target.value)} style={{ minWidth: '120px', maxWidth: '180px', flex: 1, padding: '6px 12px', border: '1px solid var(--outline-variant)', borderRadius: '12px', fontSize: '13px', color: 'var(--text)', background: 'var(--input-bg)', fontFamily: 'inherit' }} /></div>
+                <div className="info-row"><span className="info-label">{T.name}</span><input type="text" placeholder="My Desktop" value={clientName} onChange={e => setClientName(e.target.value)} style={{ minWidth: '120px', maxWidth: '180px', flex: 1, padding: '6px 12px', border: '1px solid var(--outline-variant)', borderRadius: '12px', fontSize: '0.9286rem', color: 'var(--text)', background: 'var(--input-bg)', fontFamily: 'inherit' }} /></div>
               </div>
               <div className="appearance-row" style={{ marginTop: '12px' }}>
                 <label className="appearance-label">{T.connectionMode}</label>
@@ -163,7 +163,7 @@ export function SettingsModal({ app }: Props) {
                 {modeSwitching && (
                   <span style={{
                     display: 'inline-flex', alignItems: 'center', gap: '6px',
-                    marginLeft: '8px', fontSize: '12px', color: 'var(--text-secondary, #888)'
+                    marginLeft: '8px', fontSize: '0.8571rem', color: 'var(--text-secondary, #888)'
                   }}>
                     <svg width="14" height="14" viewBox="0 0 24 24" style={{ animation: 'spin 1s linear infinite' }}>
                       <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray="31.4" strokeDashoffset="10" />
@@ -178,7 +178,7 @@ export function SettingsModal({ app }: Props) {
               <button className="btn-save" onClick={handleSaveName}>{T.saveDeviceBtn}</button>
             </div>
             <div style={{ padding: '0 20px 16px', display: 'flex', justifyContent: 'center' }}>
-              <button className="btn-cancel" style={{ color: 'var(--err,#ef4444)', borderColor: 'var(--err,#ef4444)', fontSize: '13px' }} onClick={handleLogout}>{T.logout}</button>
+              <button className="btn-cancel" style={{ color: 'var(--err,#ef4444)', borderColor: 'var(--err,#ef4444)', fontSize: '0.9286rem' }} onClick={handleLogout}>{T.logout}</button>
             </div>
           </div>
         )}

@@ -11,7 +11,7 @@ export function DeleteModal({ app }: Props) {
           </button>
         </div>
         <div className="modal-body">
-          <p id="deleteModalText" style={{fontSize:'14px',color:'var(--text)'}}>{app.deleteModalText}</p>
+          <p id="deleteModalText" style={{fontSize:'1rem',color:'var(--text)'}}>{app.deleteModalText}</p>
         </div>
         <div className="modal-footer">
           <button className="btn-cancel" id="deleteModalCancel" onClick={() => app.setDeleteModalOpen(false)}>{app.T.cancel}</button>

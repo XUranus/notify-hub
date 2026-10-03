@@ -97,7 +97,7 @@ function ImageAttachment({ att, T }: { att: { name: string; url: string }; T: an
             <img className="att-image-preview" src={dataUrl} alt={att.name || 'image'} onClick={() => setLightbox(true)} />
             <div className="att-image-footer">
               <span className="att-image-name">{att.name || 'image'}</span>
-              <span style={{fontSize:'12px',color:'var(--accent)',cursor:'pointer'}} onClick={async e => { e.stopPropagation(); try { await api.downloadFile(att.url, att.name || 'image') } catch {} }}>{T.download} →</span>
+              <span style={{fontSize:'0.8571rem',color:'var(--accent)',cursor:'pointer'}} onClick={async e => { e.stopPropagation(); try { await api.downloadFile(att.url, att.name || 'image') } catch {} }}>{T.download} →</span>
             </div>
           </>
         )}
@@ -675,9 +675,9 @@ export function Dashboard({ app }: Props) {
             {att.url && isImageUrl(att.url)
               ? <ImageAttachment att={att} T={T} />
               : <div className="detail-att-card" onClick={async () => { try { await invoke('download_file', { url: att.url, filename: att.name || 'file' }) } catch {} }}>
-                  <span style={{fontSize:'20px'}}>📎</span>
+                  <span style={{fontSize:'1.4286rem'}}>📎</span>
                   <div className="detail-att-info"><div className="detail-att-name">{att.name || 'file'}</div></div>
-                  <span style={{fontSize:'12px',color:'var(--accent)'}}>{T.download} →</span>
+                  <span style={{fontSize:'0.8571rem',color:'var(--accent)'}}>{T.download} →</span>
                 </div>
             }
           </>}
@@ -726,11 +726,11 @@ export function Dashboard({ app }: Props) {
                   <TopicAvatar icon={detailTopicGroup.topicIcon} name={detailTopicGroup.topicName} displayName={detailTopicGroup.topicDisplayName} />
                 </div>
                 <div style={{flex:1,overflow:'hidden'}}>
-                  <div style={{fontSize:'14px',fontWeight:600,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
+                  <div style={{fontSize:'1rem',fontWeight:600,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
                     {detailTopicGroup.topicDisplayName || detailTopicGroup.topicName || T.noTopic}
                   </div>
                   {detailTopicGroup.topicDescription && (
-                    <div style={{fontSize:'12px',color:'var(--text-secondary)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',marginTop:'2px'}}>
+                    <div style={{fontSize:'0.8571rem',color:'var(--text-secondary)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',marginTop:'2px'}}>
                       {detailTopicGroup.topicDescription}
                     </div>
                   )}
@@ -891,7 +891,7 @@ export function Dashboard({ app }: Props) {
                 border:'1px solid var(--border)',
                 borderRadius:'8px',
                 padding:'12px 14px',
-                fontSize:'12px',
+                fontSize:'0.8571rem',
                 fontFamily:'monospace',
                 color:'var(--text2)',
                 wordBreak:'break-all',
@@ -901,7 +901,7 @@ export function Dashboard({ app }: Props) {
               }}>
                 {app.connStatus.text}
               </div>
-              <div style={{marginTop:'12px',fontSize:'12px',color:'var(--text3)'}}>
+              <div style={{marginTop:'12px',fontSize:'0.8571rem',color:'var(--text3)'}}>
                 {T.connectionErrorHint || 'Check your network connection and server settings.'}
               </div>
             </div>
@@ -921,10 +921,10 @@ export function Dashboard({ app }: Props) {
               <button className="modal-close" onClick={() => { setDeleteTopicTarget(null); setDeleteTopicAlsoServer(false) }}>×</button>
             </div>
             <div className="modal-body" style={{padding:'16px 20px'}}>
-              <p style={{margin:'0 0 12px',fontSize:'13px',color:'var(--text-secondary)'}}>
+              <p style={{margin:'0 0 12px',fontSize:'0.9286rem',color:'var(--text-secondary)'}}>
                 {T.deleteTopicDialogDesc} <strong>{deleteTopicTarget.topicDisplayName || deleteTopicTarget.topicName}</strong>?
               </p>
-              <label style={{display:'flex',alignItems:'center',gap:'8px',fontSize:'13px',cursor:'pointer'}}>
+              <label style={{display:'flex',alignItems:'center',gap:'8px',fontSize:'0.9286rem',cursor:'pointer'}}>
                 <input
                   type="checkbox"
                   checked={deleteTopicAlsoServer}
