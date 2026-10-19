@@ -61,7 +61,10 @@ object ConfigStore {
             clientUuid = uuid,
             clientName = p.getString(KEY_CLIENT_NAME, android.os.Build.MODEL) ?: android.os.Build.MODEL
         )
-        AppLogger.d("ConfigStore", "Loaded config: serverUrl=${config.serverUrl}")
+        // Logged without the credentials or the client UUID. `load()` is called on nearly every
+        // screen, and the UUID is this account's delivery address — worth keeping out of a log
+        // that is readable on a debug build.
+        AppLogger.d("ConfigStore", "Loaded config: serverUrl=${config.serverUrl}, configured=${!config.serverUrl.isBlank()}")
         return config
     }
 
@@ -222,14 +225,42 @@ object ConfigStore {
     fun setKeepAliveServiceRestartEnabled(context: Context, enabled: Boolean) = prefs(context).edit().putBoolean(KEY_KEEP_ALIVE_SERVICE_RESTART, enabled).apply()
 
     // Backup & Restore
-    private val ALL_PREFS = listOf("notifyhub_config", "notifyhub_messages", "notifyhub_prefs")
 
-    fun backupToJson(context: Context): String {
+    /**
+     * The prefs files this app actually writes.
+     *
+     * The list was `notifyhub_config`, `notifyhub_messages` and `notifyhub_prefs`. Two problems:
+     * `notifyhub_messages` is not a file this app has ever written to (messages live in Room, and
+     * the legacy cache was named `messages`), and I18n writes the language to `notifyhub_prefs`,
+     * which is here — so the correct set is these two. Messages themselves are not included;
+     * exporting them is a separate feature this backup never had.
+     */
+    private val ALL_PREFS = listOf(PREFS_NAME, I18N_PREFS_NAME)
+
+    private const val I18N_PREFS_NAME = "notifyhub_prefs"
+
+    /** Keys that are credentials and are excluded from a backup unless explicitly included. */
+    private val SECRET_KEYS = setOf(KEY_PASSWORD, KEY_JWT_TOKEN)
+
+    /** Marks a file as one of ours, so an unrelated JSON cannot be mistaken for a backup. */
+    private const val BACKUP_MARKER = "notifyhub_backup"
+    private const val BACKUP_VERSION = 1
+
+    /**
+     * Serialise settings to JSON.
+     *
+     * `includeSecrets` defaults to false: the file is named like something you would share or sync,
+     * and `notifyhub_config` holds the account password and a live JWT, so the default export used
+     * to carry full credentials into Downloads or a cloud drive.
+     */
+    fun backupToJson(context: Context, includeSecrets: Boolean = false): String {
         val root = JSONObject()
+        root.put(BACKUP_MARKER, BACKUP_VERSION)
         for (name in ALL_PREFS) {
             val sp = context.getSharedPreferences(name, Context.MODE_PRIVATE)
             val obj = JSONObject()
             for ((key, value) in sp.all) {
+                if (!includeSecrets && key in SECRET_KEYS) continue
                 obj.put(key, when (value) {
                     is String -> JSONObject().apply { put("type", "string"); put("value", value) }
                     is Int -> JSONObject().apply { put("type", "int"); put("value", value) }
@@ -241,17 +272,39 @@ object ConfigStore {
             }
             root.put(name, obj)
         }
-        AppLogger.d("ConfigStore", "Backup created")
+        AppLogger.d("ConfigStore", "Backup created (secrets included: $includeSecrets)")
         return root.toString(2)
     }
 
-    fun restoreFromJson(context: Context, json: String): Boolean {
+    /**
+     * Result of an attempted restore, so the UI can say what actually happened.
+     */
+    enum class RestoreResult { OK, NOT_A_BACKUP, FAILED }
+
+    /**
+     * Apply a backup.
+     *
+     * Validated, committed, and pruned. It used to fail only on a JSON parse error and skip
+     * unknown files, so `{}` or any unrelated document returned true and the app restarted
+     * claiming success; it flushed with `apply()` (asynchronous) while the caller immediately
+     * called `Runtime.exit(0)`, so the restored settings could be lost; and it never pruned, so
+     * stale keys from this device survived alongside the restored ones.
+     */
+    fun restoreFromJson(context: Context, json: String): RestoreResult {
         return try {
             val root = JSONObject(json)
+            // Shape check: without this, any valid JSON at all counted as a successful restore.
+            if (!root.has(BACKUP_MARKER)) {
+                AppLogger.w("ConfigStore", "Not a NotifyHub backup (no marker)")
+                return RestoreResult.NOT_A_BACKUP
+            }
             for (name in ALL_PREFS) {
                 if (!root.has(name)) continue
                 val obj = root.getJSONObject(name)
                 val editor = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit()
+                    // Replace, not merge: keys absent from the backup are cleared, so a restored
+                    // device cannot keep this device's older account state alongside it.
+                    .clear()
                 for (key in obj.keys()) {
                     val entry = obj.getJSONObject(key)
                     when (entry.getString("type")) {
@@ -262,12 +315,18 @@ object ConfigStore {
                         "boolean" -> editor.putBoolean(key, entry.getBoolean("value"))
                     }
                 }
-                editor.apply()
+                // commit(), not apply(): the caller restarts the process immediately, and apply()
+                // only schedules the write.
+                if (!editor.commit()) {
+                    AppLogger.e("ConfigStore", "restoreFromJson: commit failed for $name", null)
+                    return RestoreResult.FAILED
+                }
             }
-            true
+            AppLogger.i("ConfigStore", "Backup restored")
+            RestoreResult.OK
         } catch (e: Exception) {
             AppLogger.e("ConfigStore", "restoreFromJson failed", e)
-            false
+            RestoreResult.FAILED
         }
     }
 }

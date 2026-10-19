@@ -119,7 +119,7 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
                 if (!resp.isSuccessful) {
                     AppLogger.w(TAG, "Register failed: ${resp.code}")
                 } else {
-                    AppLogger.i(TAG, "Registered client uuid=$uuid")
+                    AppLogger.i(TAG, "Client registered")
                 }
                 resp.isSuccessful
             }
@@ -146,7 +146,7 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
                 if (!resp.isSuccessful) {
                     AppLogger.w(TAG, "Update client failed: ${resp.code}")
                 } else {
-                    AppLogger.i(TAG, "Client updated uuid=$uuid")
+                    AppLogger.i(TAG, "Client updated")
                 }
                 resp.isSuccessful
             }
@@ -414,7 +414,7 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
                 if (!resp.isSuccessful) {
                     AppLogger.w(TAG, "Delete topic failed: ${resp.code}")
                 } else {
-                    AppLogger.i(TAG, "Topic deleted: $topicId")
+                    AppLogger.i(TAG, "Topic deleted")
                 }
                 resp.isSuccessful
             }

@@ -46,7 +46,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
      * Uploads the token to the server so it can send push notifications.
      */
     override fun onNewToken(token: String) {
-        AppLogger.d(TAG, "FCM token refreshed: ${token.take(16)}...")
+        AppLogger.d(TAG, "FCM token refreshed")
         scope.launch {
             uploadFcmToken(token)
         }

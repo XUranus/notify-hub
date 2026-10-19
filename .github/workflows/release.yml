@@ -298,19 +298,37 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Build APK
+      # Signing material for the release APK. Without it the only buildable APK is the debug
+      # one, which is what used to ship — a debuggable binary whose SharedPreferences are
+      # readable over adb, and whose stored JWT and password are therefore exposed on any
+      # device with USB debugging enabled.
+      - name: Write keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not set, so no signed release can be built."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
+      - name: Build release APK
         working-directory: android
         env:
           ANDROID_HOME: ${{ env.ANDROID_HOME || '/usr/local/lib/android/sdk' }}
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2g"
+          NOTIFYHUB_KEYSTORE: ${{ runner.temp }}/release.keystore
+          NOTIFYHUB_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NOTIFYHUB_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NOTIFYHUB_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew clean assembleDebug --stacktrace --no-build-cache
+          ./gradlew clean assembleRelease --stacktrace --no-build-cache
 
       - name: Rename artifact
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -1)
+          APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -1)
           cp "$APK" "NotifyHub-Android_${VERSION}.apk"
 
       - uses: actions/upload-artifact@v4

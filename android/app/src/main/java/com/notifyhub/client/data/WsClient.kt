@@ -39,10 +39,15 @@ class WsClient(
         val wsUrl = serverUrl.trimEnd('/').let {
             it.replaceFirst("https://", "wss://")
                 .replaceFirst("http://", "ws://")
-        } + "/api/user/push/ws?uuid=$uuid&token=$jwtToken"
+        } + "/api/user/push/ws?uuid=$uuid"
 
         val request = Request.Builder()
             .url(wsUrl)
+            // The JWT goes in the header, not the query string. It used to be appended as
+            // `&token=$jwtToken`, which put a live bearer token into every server log, proxy log
+            // and URL that touched the handshake — and the server already prefers the header,
+            // as SseClient uses.
+            .header("Authorization", "Bearer $jwtToken")
             .build()
 
         ws = client.newWebSocket(request, object : WebSocketListener() {

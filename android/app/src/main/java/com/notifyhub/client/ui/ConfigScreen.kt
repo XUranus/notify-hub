@@ -307,6 +307,18 @@ fun ConfigScreen(
                             isError = serverUrl.isBlank(),
                             shape = RoundedCornerShape(28.dp)
                         )
+                        // Say it plainly when the login will travel in the clear. Cleartext has to
+                        // stay permitted (a self-hosted server is often a plain-HTTP LAN address,
+                        // which Android's network security config cannot express as an allowlist),
+                        // so the informed choice is the user's to make.
+                        if (serverUrl.trim().startsWith("http://")) {
+                            Text(
+                                i18n("config_cleartext_warning"),
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(start = 4.dp)
+                            )
+                        }
 
                         // Device Name
                         OutlinedTextField(

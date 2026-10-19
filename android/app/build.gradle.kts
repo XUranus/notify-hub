@@ -16,13 +16,36 @@ android {
         targetSdk = 35
         versionCode = 7
         versionName = "0.6.2"
+        // Needed to run anything in src/androidTest — the migration test lives there.
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        // Release signing comes from the environment (CI writes the keystore from a secret and
+        // passes these). It used to sign release builds with the *debug* keystore, which is shared
+        // and public, and the debug APK is what actually shipped.
+        //
+        // No fallback is provided on purpose: a release build with no signing config fails the
+        // build rather than silently producing something unsigned or debug-signed.
+        val keystorePath = System.getenv("NOTIFYHUB_KEYSTORE")
+        if (keystorePath != null) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("NOTIFYHUB_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("NOTIFYHUB_KEY_ALIAS")
+                keyPassword = System.getenv("NOTIFYHUB_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Minification and shrinking are on for release. The block existed but was never
+            // built, so both were untested; enabling them here means CI exercises them.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

@@ -15,8 +15,16 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!--
+      Cloud backup is off. The client UUID, the JWT and the account password all live in
+      notifyhub_config alongside the preferences, and SharedPreferences backup is whole-file, so
+      any rules that kept the settings would also have carried the credentials onto a different
+      device — giving two devices the same client identity, with messages routing to whichever
+      registered last. The app has its own export/import (which excludes credentials), so
+      migration does not depend on this.
+    -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="NotifyHub"

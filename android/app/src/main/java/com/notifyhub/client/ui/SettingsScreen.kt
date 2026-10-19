@@ -825,12 +825,15 @@ fun SettingsScreen(
 
             ListItem(
                 headlineContent = { Text(i18n("settings_backup_export"), fontSize = 15.sp, fontWeight = FontWeight.Medium) },
+                // Says what is *not* in the file. The export used to include the account password
+                // and a live JWT, which is a poor thing to put in a file named like a backup.
+                supportingContent = { Text(i18n("backup_excludes_secrets"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) },
                 leadingContent = {
                     Icon(Icons.Default.Backup, contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
                 },
                 modifier = Modifier.clickable {
-                    backupJson.value = ConfigStore.backupToJson(context)
+                    backupJson.value = ConfigStore.backupToJson(context, includeSecrets = false)
                     backupLauncher.launch("notifyhub_backup_${System.currentTimeMillis()}.json")
                 }
             )
@@ -871,15 +874,25 @@ fun SettingsScreen(
                                         context.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
                                     }
                                 }
-                                if (json != null && ConfigStore.restoreFromJson(context, json)) {
-                                    Toast.makeText(context, i18n("restore_success"), Toast.LENGTH_SHORT).show()
-                                    // Reload config and restart
-                                    val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-                                    intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    context.startActivity(intent)
-                                    Runtime.getRuntime().exit(0)
+                                val result = if (json != null) {
+                                    ConfigStore.restoreFromJson(context, json)
                                 } else {
-                                    Toast.makeText(context, i18n("restore_failed"), Toast.LENGTH_LONG).show()
+                                    ConfigStore.RestoreResult.FAILED
+                                }
+                                when (result) {
+                                    ConfigStore.RestoreResult.OK -> {
+                                        Toast.makeText(context, i18n("restore_success"), Toast.LENGTH_SHORT).show()
+                                        // Reload config and restart. The settings writes were
+                                        // committed synchronously, so exiting here cannot lose them.
+                                        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                                        intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        context.startActivity(intent)
+                                        Runtime.getRuntime().exit(0)
+                                    }
+                                    ConfigStore.RestoreResult.NOT_A_BACKUP ->
+                                        Toast.makeText(context, i18n("restore_not_a_backup"), Toast.LENGTH_LONG).show()
+                                    ConfigStore.RestoreResult.FAILED ->
+                                        Toast.makeText(context, i18n("restore_failed"), Toast.LENGTH_LONG).show()
                                 }
                                 showRestoreConfirm = false
                                 pendingRestoreUri = null

@@ -201,7 +201,7 @@ class PollService : Service() {
         pollJob = scope.launch {
             var config = ConfigStore.load(this@PollService)
             val mode = ConfigStore.getConnectionMode(this@PollService)
-            AppLogger.d(TAG, "Connection started: mode=$mode, serverUrl=${config.serverUrl}, uuid=${config.clientUuid}")
+            AppLogger.d(TAG, "Connection started: mode=$mode, serverUrl=${config.serverUrl}")
 
             // Login if JWT is empty
             var jwt = config.jwtToken
@@ -235,7 +235,7 @@ class PollService : Service() {
                         fcm.token.await()
                     }
                     if (fcmToken != null) {
-                        AppLogger.i(TAG, "FCM token obtained: ${fcmToken!!.take(20)}...")
+                        AppLogger.i(TAG, "FCM token obtained")
                     } else {
                         AppLogger.w(TAG, "FCM token fetch timed out")
                     }
