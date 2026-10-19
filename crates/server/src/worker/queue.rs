@@ -39,8 +39,9 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
     let now = chrono::Utc::now().timestamp();
 
     // Atomically claim a batch of messages using UPDATE...RETURNING
-    // (id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url, attachment, format, user_id, topic_id)
-    let messages: Vec<(String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<i64>, Option<String>)> = sqlx::query_as(
+    // (id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url,
+    //  attachment, format, user_id, topic_id, level, priority, created_at)
+    let messages: Vec<(String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<i64>, Option<String>, String, i64, i64)> = sqlx::query_as(
         r#"UPDATE messages SET status = 'sending'
            WHERE id IN (
              SELECT id FROM messages
@@ -49,7 +50,7 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
              ORDER BY priority DESC, created_at ASC
              LIMIT ?
            )
-           RETURNING id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url, attachment, format, user_id, topic_id"#
+           RETURNING id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url, attachment, format, user_id, topic_id, level, priority, created_at"#
     )
     .bind(now)
     .bind(now)
@@ -60,7 +61,7 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
     let count = messages.len();
 
     for msg in messages {
-        let (id, channel_type_str, channel_id, to_address, subject, body, _template_vars, tags, url, attachment, format, user_id, topic_id) = msg;
+        let (id, channel_type_str, channel_id, to_address, subject, body, _template_vars, tags, url, attachment, format, user_id, topic_id, level, priority, created_at) = msg;
 
         let channel_type: ChannelType = channel_type_str.parse().unwrap_or(ChannelType::Push);
         let body_str = body.unwrap_or_default();
@@ -106,7 +107,11 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
 
                     // Create push messages for connected clients + send FCM
                     if channel_type == ChannelType::Push {
-                        create_push_messages(pool, push_state, config, &id, user_id_val, &to_address, subject.as_deref(), &body_str, &tags, &url, &attachment, &format, &topic_id).await;
+                        create_push_messages(
+                            pool, push_state, config, &id, user_id_val, &to_address,
+                            subject.as_deref(), &body_str, &tags, &url, &attachment, &format,
+                            &topic_id, &level, priority, created_at,
+                        ).await;
                     }
 
                     // Check if user has "don't keep messages" policy (-1)
@@ -174,6 +179,14 @@ async fn handle_failure(pool: &SqlitePool, id: &str, error: Option<&str>, now: i
     }
 }
 
+/// Epoch seconds as an unambiguous RFC 3339 instant, which is what every payload carries so a
+/// client can show when a message was sent rather than when it happened to arrive.
+fn rfc3339(epoch_seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch_seconds, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
 async fn create_push_messages(
     pool: &SqlitePool,
     push_state: &PushState,
@@ -188,6 +201,9 @@ async fn create_push_messages(
     attachment: &Option<String>,
     format: &str,
     topic_id: &Option<String>,
+    level: &str,
+    priority: i64,
+    created_at: i64,
 ) {
     // Find clients to deliver to (uuid + fcm_token)
     let clients: Vec<(String, Option<String>)> = if to_address == "*" || to_address.is_empty() || to_address == "__broadcast__" {
@@ -206,7 +222,6 @@ async fn create_push_messages(
     };
 
     let title = subject.unwrap_or("Notification");
-    let now = chrono::Utc::now().timestamp();
     let tags_str = tags.as_deref().unwrap_or("[]");
 
     // Look up topic info if topic_id is present
@@ -259,11 +274,13 @@ async fn create_push_messages(
         .bind(source_message_id)
         .bind(title)
         .bind(body)
-        .bind("info")
+        // Carried from the source message rather than hardcoded, so the client's urgency tiers
+        // (heads-up priority, wake-screen intent, level colours) can actually fire.
+        .bind(level)
         .bind(0i32)
-        .bind(now)
+        .bind(created_at)
         .bind(tags_str)
-        .bind(0i64)
+        .bind(priority)
         .bind(url)
         .bind(attachment)
         .bind(format)
@@ -282,8 +299,12 @@ async fn create_push_messages(
                 data.insert("id".to_string(), push_ids[i].clone());
                 data.insert("title".to_string(), title.to_string());
                 data.insert("body".to_string(), body.to_string());
-                data.insert("level".to_string(), "info".to_string());
+                data.insert("level".to_string(), level.to_string());
                 data.insert("tags".to_string(), tags_str.to_string());
+                data.insert("priority".to_string(), priority.to_string());
+                // The send time, so the client can show when a message was sent rather than when
+                // it happened to be received — no delivery path carried a timestamp before this.
+                data.insert("createdAt".to_string(), rfc3339(created_at));
                 data.insert("url".to_string(), url.clone().unwrap_or_default());
                 data.insert("attachment".to_string(), attachment.clone().unwrap_or_default());
                 data.insert("format".to_string(), format.to_string());
@@ -309,9 +330,10 @@ async fn create_push_messages(
             "sourceMessageId": source_message_id,
             "title": title,
             "body": body,
-            "level": "info",
+            "level": level,
             "tags": tags_str,
-            "priority": 0,
+            "priority": priority,
+            "createdAt": rfc3339(created_at),
             "url": url,
             "attachment": attachment.as_deref(),
             "format": format,

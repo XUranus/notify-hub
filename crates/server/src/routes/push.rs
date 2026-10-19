@@ -15,6 +15,11 @@ use notifyhub_common::types::ApiResponse;
 use crate::auth::middleware::{AuthUser, require_admin};
 use crate::AppState;
 
+/// How many undelivered messages go out in one reconnect batch.
+const BACKLOG_BATCH_LIMIT: i64 = 100;
+/// Bound on the drain loop, in case a client keeps failing to ack while new rows arrive.
+const BACKLOG_DRAIN_MAX_ROUNDS: u32 = 50;
+
 // ── PushState: in-memory broadcast channels for real-time delivery ──
 
 #[derive(Clone)]
@@ -129,6 +134,7 @@ struct PushMessageRow {
     topic_display_name: Option<String>,
     topic_description: Option<String>,
     topic_icon: Option<String>,
+    created_at: i64,
 }
 
 impl PushMessageRow {
@@ -150,6 +156,11 @@ impl PushMessageRow {
             "topicDisplayName": self.topic_display_name,
             "topicDescription": self.topic_description,
             "topicIcon": self.topic_icon,
+            // RFC 3339: no delivery path carried a timestamp before, so a backlog delivered after
+            // an outage was stamped with the client's clock at reconnect time.
+            "createdAt": chrono::DateTime::from_timestamp(self.created_at, 0)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_default(),
         })
     }
 }
@@ -175,6 +186,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for PushMessageRow {
             topic_display_name: row.try_get("topic_display_name").ok(),
             topic_description: row.try_get("topic_description").ok(),
             topic_icon: row.try_get("topic_icon").ok(),
+            created_at: row.try_get("created_at").unwrap_or(0),
         })
     }
 }
@@ -390,7 +402,7 @@ async fn poll_messages(
 
     let rows: Vec<PushMessageRow> = sqlx::query_as(
         r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body, pm.level,
-                  pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id,
+                  pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
                   t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
            FROM push_messages pm
            LEFT JOIN topics t ON t.id = pm.topic_id
@@ -510,7 +522,7 @@ async fn stream_messages(
         // Send any undelivered messages from DB first (limit to 100)
         let rows: Vec<PushMessageRow> = sqlx::query_as(
             r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
-                      pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id,
+                      pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
                       t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
                FROM push_messages pm
                LEFT JOIN topics t ON t.id = pm.topic_id
@@ -521,27 +533,43 @@ async fn stream_messages(
         .bind(user_id).bind(&client_uuid).bind(&client_uuid)
         .fetch_all(&pool).await.unwrap_or_default();
 
-        // Send initial undelivered messages as a batch: {"data": [...]}
-        if !rows.is_empty() {
-            // Count remaining undelivered messages not in this batch
-            let remaining: (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM push_messages WHERE user_id = ? AND delivered = 0 AND (client_uuid = ? OR ? = '')"
-            )
-            .bind(user_id).bind(&client_uuid).bind(&client_uuid)
-            .fetch_one(&pool).await.unwrap_or((0,));
+        // Drain the whole undelivered backlog, not just the first 100.
+        //
+        // Each batch used to be followed by a `hasMore` flag that both clients ignored, so a
+        // client returning after a long absence received only the first 100 and acked them —
+        // and in SSE mode there is no poll to pick up the rest. Marking the batch delivered
+        // before the next query is what lets this loop terminate.
+        let mut batch = rows;
+        let mut rounds = 0u32;
+        while !batch.is_empty() && rounds < BACKLOG_DRAIN_MAX_ROUNDS {
+            rounds += 1;
+            let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-            let has_more = remaining.0 > rows.len() as i64;
-
-            let messages: Vec<serde_json::Value> = rows.iter().map(|r| r.to_json()).collect();
+            let messages: Vec<serde_json::Value> = batch.iter().map(|r| r.to_json()).collect();
             let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
             yield Ok(Event::default().data(serde_json::to_string(&wrapper).unwrap_or_default()));
 
-            // Mark sent messages as delivered
-            for row in &rows {
+            for row in &batch {
                 sqlx::query("UPDATE push_messages SET delivered = 1 WHERE id = ?")
                     .bind(&row.id)
                     .execute(&pool).await.ok();
             }
+
+            if !has_more {
+                break;
+            }
+            batch = sqlx::query_as(
+                r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
+                          pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
+                          t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
+                   FROM push_messages pm
+                   LEFT JOIN topics t ON t.id = pm.topic_id
+                   WHERE pm.user_id = ? AND pm.delivered = 0
+                     AND (pm.client_uuid = ? OR ? = '')
+                   ORDER BY pm.created_at ASC LIMIT ?"#
+            )
+            .bind(user_id).bind(&client_uuid).bind(&client_uuid).bind(BACKLOG_BATCH_LIMIT)
+            .fetch_all(&pool).await.unwrap_or_default();
         }
 
         // Subscribe to real-time messages
@@ -593,7 +621,7 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
     // Send undelivered messages from DB first as a batch (limit to 100)
     let rows: Vec<PushMessageRow> = sqlx::query_as(
         r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
-                  pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id,
+                  pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
                   t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
            FROM push_messages pm
            LEFT JOIN topics t ON t.id = pm.topic_id
@@ -604,29 +632,43 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
     .bind(user_id).bind(&client_uuid).bind(&client_uuid)
     .fetch_all(&state.pool).await.unwrap_or_default();
 
-    if !rows.is_empty() {
-        // Count remaining undelivered messages not in this batch
-        let remaining: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM push_messages WHERE user_id = ? AND delivered = 0 AND (client_uuid = ? OR ? = '')"
-        )
-        .bind(user_id).bind(&client_uuid).bind(&client_uuid)
-        .fetch_one(&state.pool).await.unwrap_or((0,));
+    // Drain the whole undelivered backlog, as the SSE path does. The batch used to be followed by
+    // a `hasMore` flag that both clients ignored, so a client that had been away received only the
+    // first 100 messages and acked them.
+    let mut batch = rows;
+    let mut rounds = 0u32;
+    while !batch.is_empty() && rounds < BACKLOG_DRAIN_MAX_ROUNDS {
+        rounds += 1;
+        let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-        let has_more = remaining.0 > rows.len() as i64;
-
-        let messages: Vec<serde_json::Value> = rows.iter().map(|r| r.to_json()).collect();
+        let messages: Vec<serde_json::Value> = batch.iter().map(|r| r.to_json()).collect();
         let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
         if socket.send(Message::Text(serde_json::to_string(&wrapper).unwrap_or_default().into())).await.is_err() {
             tracing::info!("[ws] Client disconnected (user_id={user_id})");
             return;
         }
 
-        // Mark sent messages as delivered
-        for row in &rows {
+        for row in &batch {
             sqlx::query("UPDATE push_messages SET delivered = 1 WHERE id = ?")
                 .bind(&row.id)
                 .execute(&state.pool).await.ok();
         }
+
+        if !has_more {
+            break;
+        }
+        batch = sqlx::query_as(
+            r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
+                      pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
+                      t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
+               FROM push_messages pm
+               LEFT JOIN topics t ON t.id = pm.topic_id
+               WHERE pm.user_id = ? AND pm.delivered = 0
+                 AND (pm.client_uuid = ? OR ? = '')
+               ORDER BY pm.created_at ASC LIMIT ?"#
+        )
+        .bind(user_id).bind(&client_uuid).bind(&client_uuid).bind(BACKLOG_BATCH_LIMIT)
+        .fetch_all(&state.pool).await.unwrap_or_default();
     }
 
     // Subscribe to real-time messages

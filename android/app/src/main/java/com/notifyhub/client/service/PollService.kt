@@ -319,14 +319,12 @@ class PollService : Service() {
     }
 
     private suspend fun ackWithRetry(api: ApiClient, uuid: String, ids: List<String>, maxRetries: Int = 3) {
+        // ack() reports failure rather than swallowing it, so this loop can actually retry. It
+        // never could before: the old ack() caught everything internally and returned Unit.
         for (attempt in 1..maxRetries) {
-            try {
-                api.ack(uuid, ids)
-                return
-            } catch (e: Exception) {
-                AppLogger.w(TAG, "ACK attempt $attempt/$maxRetries failed: ${e.message}")
-                if (attempt < maxRetries) delay(1000L)
-            }
+            if (api.ack(uuid, ids)) return
+            AppLogger.w(TAG, "ACK attempt $attempt/$maxRetries failed")
+            if (attempt < maxRetries) delay(1000L)
         }
         AppLogger.e(TAG, "ACK failed after $maxRetries attempts")
     }
@@ -874,13 +872,10 @@ class PollService : Service() {
                 val serverUrl = ConfigStore.load(this@PollService).serverUrl.trimEnd('/')
                 val fullUrl = if (url.startsWith("http")) url else "$serverUrl$url"
 
-                // Download with OkHttp (has proper timeouts)
-                val downloadClient = OkHttpClient.Builder()
-                    .connectTimeout(Constants.CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
-                    .readTimeout(Constants.READ_TIMEOUT_SECS, TimeUnit.SECONDS)
-                    .build()
+                // Reuse the app-wide client (ApiClient.http) rather than building a fresh
+                // OkHttpClient — with its own pool and dispatcher — for every image.
                 val request = Request.Builder().url(fullUrl).build()
-                val response = downloadClient.newCall(request).execute()
+                val response = ApiClient.downloadClient.newCall(request).execute()
                 if (!response.isSuccessful) return@launch
                 val bytes = response.body?.bytes() ?: return@launch
                 if (bytes.size > MAX_AUTO_DOWNLOAD_SIZE) return@launch

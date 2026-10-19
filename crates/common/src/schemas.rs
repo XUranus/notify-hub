@@ -27,6 +27,10 @@ pub struct SendMessageRequest {
     pub attachment: Option<AttachmentRequest>,
     #[serde(default)]
     pub format: BodyFormat,
+    /// Severity of the message: `info` (default), `warning`, `error` or `critical`. The client
+    /// escalates `warning` and above to a heads-up notification and wakes the screen for `error`
+    /// and `critical`. Optional, so existing callers are unaffected.
+    pub level: Option<String>,
     pub scheduled_at: Option<String>,
 }
 
@@ -358,7 +362,22 @@ pub struct AttachmentStats {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadQuota {
+    /// Bytes currently used by this user's attachments.
+    pub used_bytes: i64,
+    /// Total quota in bytes. `None` means unlimited (admin).
+    pub max_total_size: Option<i64>,
+    /// Per-file size limit in bytes, from `attachment_max_file_size`. `None` means unlimited.
+    pub max_file_size: Option<i64>,
+    /// Bytes still available. `None` means unlimited (admin).
+    pub remaining_bytes: Option<i64>,
+    /// Number of attachments this user holds.
+    pub file_count: i64,
+    /// Whether this user is an admin (who has no quota).
+    pub is_admin: bool,
+    /// Retained for backwards compatibility.
+    #[deprecated(note = "use max_total_size; kept so older clients keep parsing")]
     pub used: i64,
+    #[deprecated(note = "use max_total_size; kept so older clients keep parsing")]
     pub limit: i64,
 }
 

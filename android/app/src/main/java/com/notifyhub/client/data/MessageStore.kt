@@ -230,40 +230,47 @@ object MessageStore {
     /**
      * Save messages, filtering out duplicates that already exist in the local database.
      * Returns only the newly inserted (non-duplicate) messages.
+     *
+     * The duplicate check, the insert and the cap all run in one transaction. They used to be
+     * separate statements, so a message arriving over FCM and SSE at the same moment could pass
+     * both existence checks and be inserted twice — producing two notifications, because "new" was
+     * computed before the insert.
      */
     suspend fun save(context: Context, messages: List<PushMessage>): List<PushMessage> {
         ensureMigrated(context)
-        val dao = AppDatabase.getInstance(context).messageDao()
         if (messages.isEmpty()) return emptyList()
+        val db = AppDatabase.getInstance(context)
 
-        val incomingIds = messages.map { it.id }
-        val existingIds = dao.getExistingIds(incomingIds).toSet()
-        val newMessages = messages.filter { it.id !in existingIds }
+        val newMessages = db.withTransaction {
+            val dao = db.messageDao()
+            // De-duplicate within the batch as well as against the database.
+            val seen = mutableSetOf<String>()
+            val incomingIds = messages.mapNotNull { it.id }.filter { seen.add(it) }
+            val existingIds = dao.getExistingIds(incomingIds).toSet()
+            val fresh = messages
+                .distinctBy { it.id }
+                .filter { it.id !in existingIds }
 
-        if (newMessages.isEmpty()) {
-            for (msg in messages) {
-                AppLogger.w(TAG, "Duplicate message ignored: id=${msg.id}")
+            if (fresh.isNotEmpty()) {
+                dao.insertAll(fresh.map { it.toEntity() })
+                // Enforce the cap here, where it can actually run. trimExcess() computed a value
+                // and logged "no-op (handled by the cap in DAO)" while no DAO query trimmed
+                // anything, so the database grew without bound.
+                dao.trimToNewest(MAX_MESSAGES)
             }
-            return emptyList()
+            fresh
         }
 
+        val freshIds = newMessages.mapTo(mutableSetOf()) { it.id }
         for (msg in messages) {
-            if (msg.id in existingIds) {
+            if (msg.id !in freshIds) {
                 AppLogger.w(TAG, "Duplicate message ignored: id=${msg.id}")
             }
         }
-
-        val entities = newMessages.map { it.toEntity() }
-        dao.insertAll(entities)
-        AppLogger.i(TAG, "Stored ${newMessages.size} new messages (${messages.size - newMessages.size} duplicates)")
-        trimExcess(context)
+        if (newMessages.isNotEmpty()) {
+            AppLogger.i(TAG, "Stored ${newMessages.size} new messages (${messages.size - newMessages.size} duplicates)")
+        }
         return newMessages
-    }
-
-    private suspend fun trimExcess(context: Context) {
-        val dao = AppDatabase.getInstance(context).messageDao()
-        val latest = dao.getLatestReceivedAt() ?: return
-        AppLogger.d(TAG, "trimExcess: no-op (handled by ${MAX_MESSAGES} cap in DAO)")
     }
 
     suspend fun markAsRead(context: Context, id: String) {

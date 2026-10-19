@@ -85,6 +85,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val topicDisplayName = data["topicDisplayName"]
         val topicDescription = data["topicDescription"]
         val topicIcon = data["topicIcon"]
+        // The server's send time, which is what the list should show. Falls back to now only if an
+        // older server omits it, so the message still appears.
+        val createdAt = data["createdAt"]
+        val priority = data["priority"]?.toIntOrNull() ?: 0
 
         // Save to local database and always ACK to prevent server retries
         scope.launch {
@@ -97,6 +101,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     body = body,
                     level = level,
                     delivered = true,
+                    priority = priority,
                     tags = tags,
                     url = url,
                     attachment = attachment,
@@ -106,10 +111,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     topicDisplayName = topicDisplayName,
                     topicDescription = topicDescription,
                     topicIcon = topicIcon,
-                    // Emit a real offset-bearing instant. This used to format the device's local
-                    // wall clock with a 'T'-separated pattern and no zone, which the store then
-                    // read as UTC — shifting every FCM message by the device's offset.
-                    createdAt = java.time.OffsetDateTime.now().toString()
+                    // The server's send time. This used to be the device's local wall clock
+                    // formatted with a 'T'-separated pattern and no zone, which the store then read
+                    // as UTC — shifting every FCM message by the device's offset.
+                    createdAt = createdAt ?: java.time.OffsetDateTime.now().toString()
                 )
                 val newMessages = MessageStore.save(this@MyFirebaseMessagingService, listOf(pushMsg))
                 AppLogger.d(TAG, "FCM message saved: $msgId (${newMessages.size} new)")
@@ -117,10 +122,8 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 // Always ack to prevent server from retrying FCM delivery (L3 fix)
                 if (config.jwtToken.isNotBlank() && config.serverUrl.isNotBlank()) {
                     val api = ApiClient(config.serverUrl, config.jwtToken)
-                    try {
-                        api.ack(config.clientUuid, listOf(msgId))
-                    } catch (e: Exception) {
-                        AppLogger.e(TAG, "FCM ack failed", e)
+                    if (!api.ack(config.clientUuid, listOf(msgId))) {
+                        AppLogger.e(TAG, "FCM ack failed", null)
                     }
                 }
 

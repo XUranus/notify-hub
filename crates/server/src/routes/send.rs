@@ -147,8 +147,8 @@ async fn send_message(
         r#"INSERT INTO messages
            (id, user_id, channel_type, channel_id, to_address, subject, body,
             template_id, status, idempotency_key, ip_address, ip_location, topic_id,
-            scheduled_at, created_at, tags, priority, url, attachment, format)
-           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            scheduled_at, created_at, tags, priority, url, attachment, format, level)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(&id)
     .bind(user_id)
@@ -169,6 +169,9 @@ async fn send_message(
     .bind(&req.url)
     .bind(&attachment_json)
     .bind(req.format.as_str())
+    // Defaults to "info" when the caller does not name a level, which is what every message used
+    // to be regardless of the sender's intent.
+    .bind(validate_level(req.level.as_deref())?)
     .execute(&state.pool)
     .await?;
 
@@ -255,4 +258,21 @@ fn parse_delay(delay: &str, now: i64) -> Result<i64, AppError> {
     };
 
     Ok(now + amount * multiplier)
+}
+
+/// Accept only the levels the clients understand, so a typo cannot silently become "info".
+fn validate_level(level: Option<&str>) -> Result<&'static str, AppError> {
+    match level.map(|l| l.trim().to_lowercase()) {
+        None => Ok("info"),
+        Some(l) => match l.as_str() {
+            "" | "info" => Ok("info"),
+            "warn" | "warning" => Ok("warning"),
+            "error" => Ok("error"),
+            "critical" => Ok("critical"),
+            "debug" => Ok("debug"),
+            other => Err(AppError::BadRequest(format!(
+                "unknown level '{other}': expected one of info, warning, error, critical, debug"
+            ))),
+        },
+    }
 }

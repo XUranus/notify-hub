@@ -2,21 +2,25 @@ package com.notifyhub.client.data
 
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import com.notifyhub.client.Constants
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import okio.source
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
 class PollException(val code: Int, message: String) : Exception(message)
 
 class ApiClient(private val serverUrl: String, private val jwtToken: String) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .build()
+    // One client for the whole app. Every ApiClient used to build its own, and
+    // tryAutoDownloadImage built another per image, so each carried a separate connection pool and
+    // dispatcher and connection reuse never happened on the paths that need it most.
+    private val client: OkHttpClient get() = http
 
     private val gson = Gson()
     private val JSON = "application/json; charset=utf-8".toMediaType()
@@ -24,14 +28,29 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
     companion object {
         private const val TAG = "ApiClient"
 
+        /** The app-wide HTTP client. Timeouts are refined per call with newBuilder(). */
+        private val http: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(Constants.CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
+                .readTimeout(Constants.READ_TIMEOUT_SECS, TimeUnit.SECONDS)
+                .build()
+        }
+
+        /**
+         * The same client, for callers outside this class that need plain HTTP (image downloads).
+         * Exposed so they share the connection pool instead of each building their own client.
+         */
+        val downloadClient: OkHttpClient get() = http
+
+        /** Uploads move real bytes, so they get a longer deadline than a JSON round trip. */
+        private const val UPLOAD_TIMEOUT_SECS = 120L
+
         /**
          * Login with username/email + password. Returns JWT token on success.
          */
         fun login(serverUrl: String, username: String, password: String): Result<String> {
-            val httpClient = OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(10, TimeUnit.SECONDS)
-                .build()
+            // Reuses the app-wide client rather than building a one-shot one.
+            val httpClient = http
             val gsonInstance = Gson()
             val jsonType = "application/json; charset=utf-8".toMediaType()
 
@@ -80,7 +99,9 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
             "os" to "android",
             "arch" to arch,
             "desktop" to "Android",
-            "appVersion" to "0.6.2"
+            // Read from the build rather than a literal: this said 0.6.2 in three places in the
+            // Android tree alone, with nothing keeping them in step with versionName.
+            "appVersion" to com.notifyhub.client.BuildConfig.VERSION_NAME
         )
         if (!fcmToken.isNullOrBlank()) {
             payload["fcmToken"] = fcmToken
@@ -184,25 +205,34 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         }
     }
 
-    /** Acknowledge messages on the server so they won't be re-delivered via poll */
-    fun ack(uuid: String, ids: List<String>) {
-        if (ids.isEmpty()) return
+    /**
+     * Acknowledge messages on the server so they won't be re-delivered via poll.
+     *
+     * Returns whether the server accepted them. It used to swallow every exception and return
+     * Unit, so the three-attempt retry loop in PollService could never observe a failure and was
+     * dead code — a failed ack was neither retried nor reported.
+     */
+    fun ack(uuid: String, ids: List<String>): Boolean {
+        if (ids.isEmpty()) return true
         val body = gson.toJson(mapOf("uuid" to uuid, "messageIds" to ids))
         val request = Request.Builder()
             .url("${serverUrl.trimEnd('/')}/api/user/push/ack")
             .post(body.toRequestBody(JSON))
             .header("Authorization", "Bearer $jwtToken")
             .build()
-        try {
+        return try {
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     AppLogger.w(TAG, "Ack failed: ${resp.code}")
+                    false
                 } else {
                     AppLogger.d(TAG, "Acked ${ids.size} messages")
+                    true
                 }
             }
         } catch (e: Exception) {
             AppLogger.e(TAG, "Ack error", e)
+            false
         }
     }
 
@@ -274,7 +304,6 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         val fileCount: Int,
         val isAdmin: Boolean,
     )
-
     fun getUploadQuota(): Result<UploadQuota> {
         val request = Request.Builder()
             .url("${serverUrl.trimEnd('/')}/api/user/upload/quota")
@@ -296,6 +325,10 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
                 @Suppress("UNCHECKED_CAST")
                 val data = parsed?.get("data") as? Map<String, Any> ?: return Result.failure(Exception("No data"))
                 AppLogger.d(TAG, "Upload quota fetched")
+                // These names are the contract both clients already read — the desktop client in
+                // ComposeModal.tsx reads maxFileSize and remainingBytes too. The server used to
+                // answer with only {used, limit}, so every field here resolved to null and both
+                // guards in the composer were skipped.
                 Result.success(UploadQuota(
                     maxFileSize = (data["maxFileSize"] as? Number)?.toLong(),
                     maxTotalSize = (data["maxTotalSize"] as? Number)?.toLong(),
@@ -311,14 +344,27 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         }
     }
 
-    fun uploadFile(fileName: String, mimeType: String, inputStream: InputStream): Result<Map<String, Any?>> {
-        val bytes = inputStream.readBytes()
+    fun uploadFile(
+        fileName: String,
+        mimeType: String,
+        inputStream: InputStream,
+        declaredSize: Long = -1L,
+    ): Result<Map<String, Any?>> {
+        // The whole file used to be read into a ByteArray here, with no cap. A large pick threw
+        // OutOfMemoryError — an Error, so the caller's `catch (e: Exception)` never saw it and the
+        // process died. The stream is now passed straight to OkHttp, which writes it out in
+        // chunks, so peak memory is bounded by the buffer rather than by the file.
+        val body = object : okhttp3.RequestBody() {
+            override fun contentType() = mimeType.toMediaTypeOrNull()
+            override fun contentLength(): Long = declaredSize
+            override fun writeTo(sink: BufferedSink) {
+                inputStream.source().use { source -> sink.writeAll(source) }
+            }
+        }
+
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addFormDataPart(
-                "file", fileName,
-                bytes.toRequestBody(mimeType.toMediaType())
-            )
+            .addFormDataPart("file", fileName, body)
             .build()
 
         val request = Request.Builder()
@@ -327,17 +373,24 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
             .header("Authorization", "Bearer $jwtToken")
             .build()
 
+        // Uploads get their own deadline: a long transfer on a slow link is not a hung request.
+        val uploadClient = http.newBuilder()
+            .readTimeout(UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .writeTimeout(UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .callTimeout(UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .build()
+
         return try {
-            client.newCall(request).execute().use { resp ->
-                val body = resp.body?.string() ?: ""
+            uploadClient.newCall(request).execute().use { resp ->
+                val bodyText = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
                     val errorMsg = try {
-                        val parsed = gson.fromJson(body, Map::class.java) as? Map<*, *>
+                        val parsed = gson.fromJson(bodyText, Map::class.java) as? Map<*, *>
                         parsed?.get("error")?.toString() ?: "HTTP ${resp.code}"
                     } catch (_: Exception) { "HTTP ${resp.code}" }
                     return Result.failure(Exception(errorMsg))
                 }
-                val parsed = gson.fromJson(body, Map::class.java) as? Map<*, *>
+                val parsed = gson.fromJson(bodyText, Map::class.java) as? Map<*, *>
                 @Suppress("UNCHECKED_CAST")
                 val data = parsed?.get("data") as? Map<String, Any?> ?: return Result.failure(Exception("No data"))
                 AppLogger.i(TAG, "Uploaded file=$fileName")

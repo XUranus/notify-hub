@@ -229,10 +229,13 @@ fun ComposeScreen(
                         }
                     }
 
-                    // Upload
+                    // Upload. declaredSize lets OkHttp frame the multipart body without buffering
+                    // the file, and the stream is consumed as it is written out.
                     val inputStream = context.contentResolver.openInputStream(uri)
                         ?: return@withContext Result.failure<Map<String, Any?>>(Exception("Cannot open file"))
-                    val uploadResult = inputStream.use { api.uploadFile(fileName, mimeType, it) }
+                    val uploadResult = inputStream.use {
+                        api.uploadFile(fileName, mimeType, it, declaredSize = fileSize)
+                    }
                     uploadResult.map { data ->
                         mapOf(
                             "url" to data["url"],

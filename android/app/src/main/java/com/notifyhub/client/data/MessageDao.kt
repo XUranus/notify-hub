@@ -63,6 +63,19 @@ interface MessageDao {
     @Query("SELECT MAX(received_at) FROM messages")
     suspend fun getLatestReceivedAt(): String?
 
+    /**
+     * Delete everything past the newest [keep] rows.
+     *
+     * Unflagged rows sort first, so eviction takes the oldest unflagged message before it touches
+     * a flagged one. `LIMIT -1 OFFSET :keep` is SQLite's "everything after the first keep rows".
+     */
+    @Query(
+        "DELETE FROM messages WHERE id IN (" +
+            "SELECT id FROM messages ORDER BY flagged ASC, received_at DESC LIMIT -1 OFFSET :keep" +
+            ")"
+    )
+    suspend fun trimToNewest(keep: Int): Int
+
     @Query("DELETE FROM messages")
     suspend fun deleteAll()
 

@@ -20,22 +20,65 @@ async fn get_quota(
     auth: AuthUser,
 ) -> Result<Json<ApiResponse<UploadQuota>>, AppError> {
     let user_id = auth.user_id()?;
+    let is_admin = auth.is_admin();
 
     let used: (i64,) = sqlx::query_as("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE user_id = ?")
         .bind(user_id)
         .fetch_one(&state.pool)
         .await?;
 
-    // Default limit: 100MB
-    let limit_str: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'max_upload_size_mb'")
-        .fetch_optional(&state.pool)
-        .await?;
-    let limit_mb: i64 = limit_str.and_then(|s| s.parse().ok()).unwrap_or(100);
+    let file_count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM attachments WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_one(&state.pool)
+            .await?;
 
+    // An admin has no quota, so the limit fields are reported as unlimited rather than as a
+    // number the client would then enforce.
+    let max_total_size = if is_admin {
+        None
+    } else {
+        Some(read_size_setting(&state.pool, "max_upload_size_mb", 100).await)
+    };
+    let max_file_size = if is_admin {
+        None
+    } else {
+        Some(read_size_setting(&state.pool, "attachment_max_file_size", 1024 * 1024).await)
+    };
+    let remaining_bytes = max_total_size.map(|limit| (limit - used.0).max(0));
+
+    #[allow(deprecated)]
     Ok(Json(ApiResponse::ok(UploadQuota {
+        used_bytes: used.0,
+        max_total_size,
+        max_file_size,
+        remaining_bytes,
+        file_count: file_count.0,
+        is_admin,
         used: used.0,
-        limit: limit_mb * 1024 * 1024,
+        limit: max_total_size.unwrap_or(0),
     })))
+}
+
+/// Read a byte-size system setting. `max_upload_size_mb` is stored in megabytes and
+/// `attachment_max_file_size` in bytes, hence the separate multiplier.
+async fn read_size_setting(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    default: i64,
+) -> i64 {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    let value = stored.and_then(|s| s.parse::<i64>().ok()).unwrap_or(default);
+    if key.ends_with("_mb") {
+        value * 1024 * 1024
+    } else {
+        value
+    }
 }
 
 async fn upload_file(
@@ -49,7 +92,10 @@ async fn upload_file(
     let upload_dir = state.config.upload_dir.join(user_id.to_string());
     tokio::fs::create_dir_all(&upload_dir).await?;
 
-    while let Some(field) = multipart.next_field().await.map_err(|e| AppError::BadRequest(e.to_string()))? {
+    // Exactly one file per request: every branch below returns, so this is a single-field read,
+    // not a loop over parts. Written as `if let` because the `while` it replaces was a disguised
+    // one-shot and clippy flagged the mismatch (clippy::never_loop).
+    if let Some(field) = multipart.next_field().await.map_err(|e| AppError::BadRequest(e.to_string()))? {
         let file_name = field.file_name()
             .unwrap_or("unknown")
             .to_string();
@@ -58,17 +104,30 @@ async fn upload_file(
             .to_string();
         let data = field.bytes().await.map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+        // Per-file limit. `attachment_max_file_size` was defined as a system setting and read by
+        // nothing, so a single file larger than the intended maximum was accepted into memory
+        // before the total was even considered.
+        let is_admin = auth.is_admin();
+        if !is_admin {
+            let max_file_size = read_size_setting(&state.pool, "attachment_max_file_size", 1024 * 1024).await;
+            if data.len() as i64 > max_file_size {
+                return Err(AppError::BadRequest(format!(
+                    "file exceeds the {max_file_size} byte limit"
+                )));
+            }
+        }
+
         // Check quota
         let used: (i64,) = sqlx::query_as("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE user_id = ?")
             .bind(user_id)
             .fetch_one(&state.pool)
             .await?;
 
-        let limit_str: Option<String> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'max_upload_size_mb'")
-            .fetch_optional(&state.pool)
-            .await?;
-        let limit_mb: i64 = limit_str.and_then(|s| s.parse().ok()).unwrap_or(100);
-        let limit = limit_mb * 1024 * 1024;
+        let limit = if is_admin {
+            i64::MAX
+        } else {
+            read_size_setting(&state.pool, "max_upload_size_mb", 100).await
+        };
 
         if used.0 + data.len() as i64 > limit {
             return Err(AppError::BadRequest("upload quota exceeded".into()));
