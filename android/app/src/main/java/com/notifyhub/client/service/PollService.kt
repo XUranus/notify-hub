@@ -609,7 +609,9 @@ class PollService : Service() {
                 handleIncomingMessages(messages, "Poll")
                 handleConnectionRestored()
                 reconnectDelay = RECONNECT_BASE_MS  // Reset backoff on successful poll
-                delay(RECONNECT_BASE_MS)
+                // The steady-state interval, which is POLL_INTERVAL_MS — it used to be the
+                // reconnect base, so the declared interval was a constant nothing read.
+                delay(POLL_INTERVAL_MS)
             } catch (e: PollException) {
                 if (e.code == 401 && config.username.isNotBlank()) {
                     AppLogger.w(TAG, "JWT expired (401), re-logging in...")
