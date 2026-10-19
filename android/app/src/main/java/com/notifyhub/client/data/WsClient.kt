@@ -1,6 +1,7 @@
 package com.notifyhub.client.data
 
 import com.google.gson.Gson
+import com.notifyhub.client.Constants
 import com.google.gson.reflect.TypeToken
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,9 +26,9 @@ class WsClient(
     private val onAuthError: (() -> Unit)? = null,
 ) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(Constants.CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
-        .pingInterval(30, TimeUnit.SECONDS)
+        .pingInterval(Constants.WS_PING_INTERVAL_SECS, TimeUnit.SECONDS)
         .build()
 
     private val gson = Gson()

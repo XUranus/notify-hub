@@ -66,6 +66,7 @@ fun QrScannerScreen(
     var scannedBounds by remember { mutableStateOf<Rect?>(null) }
     var imageWidth by remember { mutableIntStateOf(0) }
     var imageHeight by remember { mutableIntStateOf(0) }
+    var imageRotation by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -108,7 +109,8 @@ fun QrScannerScreen(
                 }
                 hasCameraPermission -> {
                     CameraPreviewWithScanner(
-                        onBarcodeScanned = { raw, bounds, imgW, imgH ->
+                        onBarcodeScanned = { raw, bounds, imgW, imgH, rotation ->
+                            imageRotation = rotation
                             if (scanComplete) return@CameraPreviewWithScanner
                             try {
                                 val data = Gson().fromJson(raw, QrConnectData::class.java)
@@ -134,6 +136,7 @@ fun QrScannerScreen(
                         scannedBounds = scannedBounds,
                         imageWidth = imageWidth,
                         imageHeight = imageHeight,
+                        rotationDegrees = imageRotation,
                         modifier = Modifier.fillMaxSize()
                     )
                     if (!scanComplete) {
@@ -156,19 +159,30 @@ fun QrScannerScreen(
 
 @Composable
 private fun CameraPreviewWithScanner(
-    onBarcodeScanned: (String, Rect, Int, Int) -> Unit,
+    onBarcodeScanned: (String, Rect, Int, Int, Int) -> Unit,
     scannedBounds: Rect?,
     imageWidth: Int,
     imageHeight: Int,
+    rotationDegrees: Int,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
-    var previewWidthPx by remember { mutableIntStateOf(0) }
-    var previewHeightPx by remember { mutableIntStateOf(0) }
 
-    DisposableEffect(Unit) { onDispose { cameraExecutor.shutdown() } }
+    // Hold the provider so dispose can unbind it.
+    //
+    // The use cases were bound to the Activity lifecycle and never released, so closing the
+    // scanner left ImageAnalysis running — the camera stayed on after the screen was gone.
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try { boundProvider?.unbindAll() } catch (_: Exception) {}
+            boundProvider = null
+            cameraExecutor.shutdown()
+        }
+    }
 
     Box(modifier = modifier) {
         AndroidView(
@@ -192,7 +206,7 @@ private fun CameraPreviewWithScanner(
                                         val raw = bc.rawValue
                                         val bounds = bc.boundingBox
                                         if (raw != null && bc.format == Barcode.FORMAT_QR_CODE && bounds != null) {
-                                            onBarcodeScanned(raw, bounds, img.width, img.height)
+                                            onBarcodeScanned(raw, bounds, img.width, img.height, proxy.imageInfo.rotationDegrees)
                                         }
                                     }
                                 }
@@ -202,25 +216,52 @@ private fun CameraPreviewWithScanner(
                     try {
                         provider.unbindAll()
                         provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                        boundProvider = provider
                     } catch (_: Exception) {}
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
             },
-            modifier = Modifier.fillMaxSize().onGloballyPositioned { coords ->
-                previewWidthPx = coords.size.width
-                previewHeightPx = coords.size.height
-            }
+            modifier = Modifier.fillMaxSize()
         )
 
-        // Draw bounding box overlay when QR code is detected
-        if (scannedBounds != null && imageWidth > 0 && imageHeight > 0) {
+        // Draw bounding box overlay when QR code is detected.
+        //
+        // The bounds come from ML Kit in the analysis buffer's coordinate space, which is
+        // landscape (1280x720) and rotated for display, while the preview is a portrait view
+        // scaled to fill. The old code scaled x and y independently by preview/buffer size, which
+        // puts the box in the wrong place on a portrait screen. Project it through the same
+        // rotation and centre-crop the preview applies.
+        if (scannedBounds != null && imageWidth > 0 && imageHeight > 0 && rotationDegrees > 0) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val scaleX = size.width / imageWidth.toFloat()
-                val scaleY = size.height / imageHeight.toFloat()
-                val left = scannedBounds.left * scaleX
-                val top = scannedBounds.top * scaleY
-                val right = scannedBounds.right * scaleX
-                val bottom = scannedBounds.bottom * scaleY
+                // Rotate the buffer-space rect into the display orientation.
+                val rotated = when (rotationDegrees) {
+                    90 -> android.graphics.RectF(
+                        imageHeight - scannedBounds.bottom.toFloat(),
+                        scannedBounds.left.toFloat(),
+                        imageHeight - scannedBounds.top.toFloat(),
+                        scannedBounds.right.toFloat(),
+                    )
+                    270 -> android.graphics.RectF(
+                        scannedBounds.top.toFloat(),
+                        imageWidth - scannedBounds.right.toFloat(),
+                        scannedBounds.bottom.toFloat(),
+                        imageWidth - scannedBounds.left.toFloat(),
+                    )
+                    else -> android.graphics.RectF(scannedBounds)
+                }
+                val srcW = if (rotationDegrees == 90 || rotationDegrees == 270) imageHeight.toFloat() else imageWidth.toFloat()
+                val srcH = if (rotationDegrees == 90 || rotationDegrees == 270) imageWidth.toFloat() else imageHeight.toFloat()
+
+                // The preview fills the view, so it is centre-cropped: uniform scale, then the
+                // overflow on the shorter axis is what gets cut off.
+                val scale = maxOf(size.width / srcW, size.height / srcH)
+                val offsetX = (size.width - srcW * scale) / 2f
+                val offsetY = (size.height - srcH * scale) / 2f
+
+                val left = rotated.left * scale + offsetX
+                val top = rotated.top * scale + offsetY
+                val right = rotated.right * scale + offsetX
+                val bottom = rotated.bottom * scale + offsetY
                 drawRoundRect(
                     color = Color(0xFF4CAF50),
                     topLeft = Offset(left, top),

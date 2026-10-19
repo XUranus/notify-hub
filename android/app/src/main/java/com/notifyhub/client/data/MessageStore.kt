@@ -20,7 +20,7 @@ object MessageStore {
     private const val TAG = "MessageStore"
     private const val PREF_NAME = "messages"
     private const val KEY_LIST = "list"
-    private const val MAX_MESSAGES = 15000
+    private const val MAX_MESSAGES = com.notifyhub.client.Constants.MAX_MESSAGES
 
     private val gson = Gson()
 

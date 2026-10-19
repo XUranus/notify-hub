@@ -1,6 +1,7 @@
 package com.notifyhub.client.data
 
 import com.google.gson.Gson
+import com.notifyhub.client.Constants
 import com.google.gson.reflect.TypeToken
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,8 +26,10 @@ class SseClient(
     private val onAuthError: (() -> Unit)? = null,
 ) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS) // SSE: 90s heartbeat timeout — triggers reconnect if no data arrives
+        .connectTimeout(Constants.CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
+        // Keep-alives arrive every 30s, so silence beyond SSE_TIMEOUT_SECS means the connection is
+        // dead and should be re-established.
+        .readTimeout(Constants.SSE_TIMEOUT_SECS, TimeUnit.SECONDS)
         .build()
 
     private val gson = Gson()

@@ -51,14 +51,14 @@ class PollService : Service() {
         private const val CHANNEL_ID_SERVICE = "notifyhub_service"
         private const val CHANNEL_ID_PUSH = "notifyhub_push"
         private const val NOTIFICATION_ID_SERVICE = 1001
-        private const val POLL_INTERVAL_MS = 5000L
-        private const val BATCH_NOTIFICATION_THRESHOLD = 5
-        private const val DEBOUNCE_DELAY_MS = 3000L  // Wait 3 seconds of silence before notifying
-        /** Ceiling on the debounce window, so a continuous stream still flushes. */
-        private const val MAX_DEBOUNCE_WAIT_MS = 10000L
+        // Timings live in Constants so this class and the client classes cannot drift apart.
+        private const val POLL_INTERVAL_MS = Constants.POLL_INTERVAL_MS
+        private const val BATCH_NOTIFICATION_THRESHOLD = Constants.BATCH_NOTIFICATION_THRESHOLD
+        private const val DEBOUNCE_DELAY_MS = Constants.DEBOUNCE_DELAY_MS
+        private const val MAX_DEBOUNCE_WAIT_MS = Constants.MAX_DEBOUNCE_WAIT_MS
 
-        private const val RECONNECT_BASE_MS = 5000L
-        private const val RECONNECT_MAX_MS = 120000L  // 2 minutes max
+        private const val RECONNECT_BASE_MS = Constants.RECONNECT_BASE_MS
+        private const val RECONNECT_MAX_MS = Constants.RECONNECT_MAX_MS
 
         const val ACTION_START = "com.notifyhub.client.START_POLL"
         const val ACTION_STOP = "com.notifyhub.client.STOP_POLL"
@@ -870,7 +870,31 @@ class PollService : Service() {
         format = format ?: "text"
     )
 
-    private val MAX_AUTO_DOWNLOAD_SIZE = 5 * 1024 * 1024L // 5MB
+    private val MAX_AUTO_DOWNLOAD_SIZE = Constants.MAX_AUTO_DOWNLOAD_SIZE
+
+    /**
+     * Bound the auto-download cache.
+     *
+     * Files were written and never removed, so the directory only grew — including after the
+     * message that referenced an image was deleted, which left the file orphaned. This keeps the
+     * newest [MAX_CACHED_IMAGES] and drops older ones; a message whose image has been evicted
+     * simply shows its remote URL again.
+     */
+    private fun pruneImageCache(dir: File) {
+        try {
+            val files = dir.listFiles() ?: return
+            if (files.size <= Constants.MAX_CACHED_IMAGES) return
+            files.sortedByDescending { it.lastModified() }
+                .drop(Constants.MAX_CACHED_IMAGES)
+                .forEach { stale ->
+                    if (stale.delete()) {
+                        AppLogger.d(TAG, "Evicted cached image: ${stale.name}")
+                    }
+                }
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Image cache prune failed: ${e.message}")
+        }
+    }
 
     private fun tryAutoDownloadImage(msg: PushMessage) {
         if (msg.attachment == null) return
@@ -907,10 +931,16 @@ class PollService : Service() {
                 val imagesDir = File(filesDir, "notifyhub_images")
                 imagesDir.mkdirs()
                 val ext = name.substringAfterLast('.', "jpg")
-                val safeName = url.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+                // A stable key derived from the URL that includes a hash of the *whole* URL. The
+                // old key was the sanitized URL truncated to 64 characters, so any two URLs
+                // agreeing in their first 64 sanitized characters collided and one silently
+                // overwrote the other's file — while the row still pointed at it.
+                val safeName = url.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48) +
+                    "_" + url.hashCode().toUInt().toString(16)
                 val file = File(imagesDir, "$safeName.$ext")
                 file.writeBytes(bytes)
                 AppLogger.d(TAG, "Auto-downloaded image: $name -> ${file.absolutePath}")
+                pruneImageCache(imagesDir)
 
                 // Update message entity with local path (tied to service lifecycle)
                 try {

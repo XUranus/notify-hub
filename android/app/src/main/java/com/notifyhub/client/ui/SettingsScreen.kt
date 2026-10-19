@@ -307,7 +307,6 @@ fun SettingsScreen(
             // ── Keep-Alive Settings ──
             SettingsSectionHeader(i18n("settings_keep_alive"))
             var keepAliveMaster by remember { mutableStateOf(ConfigStore.isKeepAliveEnabled(context)) }
-            val keepAliveScope = rememberCoroutineScope()
 
             ListItem(
                 headlineContent = { Text(i18n("keep_alive_master"), fontSize = 15.sp, fontWeight = FontWeight.Medium) },

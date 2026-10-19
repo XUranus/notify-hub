@@ -258,7 +258,6 @@ fun MainScreen(
     // Snackbar state for undo
     val snackbarHostState = remember { SnackbarHostState() }
     var lastDeletedMessage by remember { mutableStateOf<LocalMessage?>(null) }
-    var lastDeletedIndex by remember { mutableStateOf(0) }
     var lastDeletedTopicMessages by remember { mutableStateOf<List<LocalMessage>?>(null) }
     var lastDeletedTopicName by remember { mutableStateOf("") }
 
@@ -1013,13 +1012,11 @@ fun MainScreen(
                             confirmValueChange = { value ->
                                 when (value) {
                                     SwipeToDismissBoxValue.EndToStart -> {
-                                        val snapshotIndex = allMessages.indexOfFirst { it.id == msg.id }
                                         scope.launch {
                                             try {
                                                 val deleted = MessageStore.delete(context, msg.id)
                                                 if (deleted != null) {
                                                     lastDeletedMessage = deleted
-                                                    lastDeletedIndex = snapshotIndex
                                                 }
                                             } catch (e: Exception) {
                                                 AppLogger.e("MainScreen", "Delete message failed", e)
@@ -1174,13 +1171,11 @@ fun MainScreen(
                                 when (value) {
                                     SwipeToDismissBoxValue.EndToStart -> {
                                         // Swipe left to delete
-                                        val snapshotIndex = allMessages.indexOfFirst { it.id == msg.id }
                                         scope.launch {
                                             try {
                                                 val deleted = MessageStore.delete(context, msg.id)
                                                 if (deleted != null) {
                                                     lastDeletedMessage = deleted
-                                                    lastDeletedIndex = snapshotIndex
                                                 }
                                             } catch (e: Exception) {
                                                 AppLogger.e("MainScreen", "Delete message failed", e)

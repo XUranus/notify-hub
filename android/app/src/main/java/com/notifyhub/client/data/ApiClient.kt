@@ -42,8 +42,6 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
          */
         val downloadClient: OkHttpClient get() = http
 
-        /** Uploads move real bytes, so they get a longer deadline than a JSON round trip. */
-        private const val UPLOAD_TIMEOUT_SECS = 120L
 
         /**
          * Login with username/email + password. Returns JWT token on success.
@@ -375,9 +373,9 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
 
         // Uploads get their own deadline: a long transfer on a slow link is not a hung request.
         val uploadClient = http.newBuilder()
-            .readTimeout(UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
-            .writeTimeout(UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
-            .callTimeout(UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .readTimeout(Constants.UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .writeTimeout(Constants.UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .callTimeout(Constants.UPLOAD_TIMEOUT_SECS, TimeUnit.SECONDS)
             .build()
 
         return try {
