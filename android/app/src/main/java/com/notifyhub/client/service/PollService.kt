@@ -54,6 +54,8 @@ class PollService : Service() {
         private const val POLL_INTERVAL_MS = 5000L
         private const val BATCH_NOTIFICATION_THRESHOLD = 5
         private const val DEBOUNCE_DELAY_MS = 3000L  // Wait 3 seconds of silence before notifying
+        /** Ceiling on the debounce window, so a continuous stream still flushes. */
+        private const val MAX_DEBOUNCE_WAIT_MS = 10000L
 
         private const val RECONNECT_BASE_MS = 5000L
         private const val RECONNECT_MAX_MS = 120000L  // 2 minutes max
@@ -147,6 +149,18 @@ class PollService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Called by the platform when a foreground service of a limited type has run for its daily
+     * allowance. `specialUse` is not one of the capped types, so on a correctly declared manifest
+     * this should not fire — but if it ever does, stop cleanly rather than being killed, and leave
+     * the keep-alive paths (sticky restart, boot receiver, work check) to bring the service back.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        AppLogger.w(TAG, "onTimeout(startId=$startId, fgsType=$fgsType) — stopping cleanly")
+        stopPolling()
+        stopSelf(startId)
+    }
+
     fun restart() {
         AppLogger.i(TAG, "PollService restart()")
         stopPolling()
@@ -163,6 +177,17 @@ class PollService : Service() {
     private val pendingMessages = mutableListOf<PushMessage>()
     @Volatile
     private var debounceJob: Job? = null
+
+    /** When the current notification burst must flush regardless of further arrivals. */
+    @Volatile
+    private var debounceDeadline = 0L
+
+    /**
+     * True while [stopPolling] is running. Read by [scheduleReconnect] so the close/failure
+     * callbacks that a deliberate stop provokes do not schedule a new connection.
+     */
+    @Volatile
+    private var stopping = false
 
     // Reconnect backoff delay — instance variable to avoid static leaks across service restarts
     @Volatile private var reconnectDelay = RECONNECT_BASE_MS
@@ -271,6 +296,12 @@ class PollService : Service() {
      * to avoid stale credentials. Deduplicates: no-op if mode changed or a reconnect is already pending.
      */
     private fun scheduleReconnect(mode: String, onStop: () -> Unit) {
+        // A deliberate stop must stay stopped: stopping a client produces a close/failure callback,
+        // and without this guard that callback would immediately schedule a reconnect.
+        if (stopping) {
+            AppLogger.d(TAG, "Not reconnecting ($mode): a stop is in progress")
+            return
+        }
         if (ConfigStore.getConnectionMode(this@PollService) != mode || reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
             onStop()
@@ -374,27 +405,44 @@ class PollService : Service() {
      * When messages arrive in rapid succession, wait [DEBOUNCE_DELAY_MS] of silence
      * before sending notifications. This prevents notification storms on reconnect.
      */
+    /**
+     * Debounce notification delivery.
+     *
+     * When messages arrive in rapid succession, wait [DEBOUNCE_DELAY_MS] of silence before
+     * notifying, which prevents a notification storm on reconnect. The wait is bounded by
+     * [MAX_DEBOUNCE_WAIT_MS]: without that ceiling a stream arriving faster than the debounce
+     * window reset the timer every time and nothing was ever flushed, so no notifications appeared
+     * and `pendingMessages` grew without bound.
+     */
     private fun debounceNotifications() {
+        // The deadline for this burst is fixed when it starts and survives every reset, so a
+        // continuous stream still flushes.
+        if (debounceDeadline == 0L) {
+            debounceDeadline = System.currentTimeMillis() + MAX_DEBOUNCE_WAIT_MS
+        }
+        val remainingToDeadline = (debounceDeadline - System.currentTimeMillis()).coerceAtLeast(0L)
+
         debounceJob?.cancel()
         debounceJob = scope.launch {
-            delay(DEBOUNCE_DELAY_MS)
+            delay(DEBOUNCE_DELAY_MS.coerceAtMost(remainingToDeadline))
             // No new messages for DEBOUNCE_DELAY_MS — flush pending notifications
             val toNotify: List<PushMessage>
             synchronized(pendingMessages) {
                 toNotify = pendingMessages.toList()
                 pendingMessages.clear()
             }
+            debounceDeadline = 0L
             if (toNotify.isEmpty()) return@launch
 
             AppLogger.i(TAG, "Debounce flushed: ${toNotify.size} message(s)")
             if (toNotify.size <= BATCH_NOTIFICATION_THRESHOLD) {
                 for (msg in toNotify) {
-                    showPushNotification(msg)
+                    dispatchNotification(msg)
                 }
             } else {
                 showBatchNotification(toNotify)
                 for (msg in toNotify.takeLast(3)) {
-                    showPushNotification(msg)
+                    dispatchNotification(msg)
                 }
             }
         }
@@ -581,29 +629,43 @@ class PollService : Service() {
     }
 
     private fun stopPolling() {
-        // Flush pending notifications before stopping
-        synchronized(pendingMessages) {
-            if (pendingMessages.isNotEmpty()) {
-                val toNotify = pendingMessages.toList()
-                pendingMessages.clear()
-                for (msg in toNotify) {
-                    showPushNotification(msg)
+        // A deliberate stop. Set this before touching the clients: stopping an SSE or WS client
+        // makes OkHttp deliver onFailure (cancel) or onClosed (close), and both of those used to
+        // schedule a *reconnect* — so every intentional stop tried to resurrect the connection it
+        // had just been told to drop.
+        stopping = true
+        try {
+            // Flush pending notifications before stopping
+            synchronized(pendingMessages) {
+                if (pendingMessages.isNotEmpty()) {
+                    val toNotify = pendingMessages.toList()
+                    pendingMessages.clear()
+                    for (msg in toNotify) {
+                        dispatchNotification(msg)
+                    }
                 }
             }
+            pollJob?.cancel()
+            pollJob = null
+            modeJob?.cancel()
+            modeJob = null
+            sseClient?.stop()
+            sseClient = null
+            wsClient?.stop()
+            wsClient = null
+            debounceJob?.cancel()
+            debounceJob = null
+            debounceDeadline = 0L
+            // Cancelled here too. It was never cancelled in this method, so a reconnect scheduled
+            // by a previous failure outlived the stop that followed it.
+            reconnectJob?.cancel()
+            reconnectJob = null
+            isConnected.value = false
+            isRunning = false
+            instance = null
+        } finally {
+            stopping = false
         }
-        pollJob?.cancel()
-        pollJob = null
-        modeJob?.cancel()
-        modeJob = null
-        sseClient?.stop()
-        sseClient = null
-        wsClient?.stop()
-        wsClient = null
-        debounceJob?.cancel()
-        debounceJob = null
-        isConnected.value = false
-        isRunning = false
-        instance = null
     }
 
     /** Enter offline mode - keep polling silently without showing login prompts */
@@ -658,52 +720,13 @@ class PollService : Service() {
         return Pair(ApiClient(serverUrl, newJwt), newJwt)
     }
 
-    private fun showPushNotification(msg: PushMessage) {
-        AppLogger.i(TAG, "Showing notification: id=${msg.id} title=${msg.title}")
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val isHighPriority = msg.level.lowercase() in listOf("error", "critical", "warning", "warn")
-
-        // Click intent — opens MainActivity and passes message ID for read marking
-        val contentIntent = PendingIntent.getActivity(
-            this, msg.id.hashCode(),
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("open_message_id", msg.id)
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val largeIcon = decodeTopicIcon(msg.topicIcon)
-            ?: BitmapFactory.decodeResource(resources, R.drawable.logo)
-
-        val displayBody = truncateForNotification(msg.body)
-
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID_PUSH)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(msg.title)
-            .setContentText(displayBody)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(msg.body))
-            .setLargeIcon(largeIcon)
-            .setContentIntent(contentIntent)
-            .setAutoCancel(true)
-            .setPriority(if (isHighPriority) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
-            .setDefaults(Notification.DEFAULT_ALL) // sound + vibrate + lights
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-
-        // Wake screen for error/critical
-        if (msg.level.lowercase() in listOf("error", "critical")) {
-            val fullScreenIntent = PendingIntent.getActivity(
-                this, msg.id.hashCode() + 10000,
-                Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                },
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            builder.setFullScreenIntent(fullScreenIntent, true)
-        }
-
-        nm.notify(msg.id.hashCode(), builder.build())
+    /**
+     * Delegates to NotificationDispatcher, which is now the single implementation used by both
+     * delivery channels. The FCM fallback used to carry its own copy, and that copy skipped the
+     * mute check.
+     */
+    private fun dispatchNotification(msg: PushMessage) {
+        NotificationDispatcher.dispatch(this, msg)
     }
 
     private fun showBatchNotification(messages: List<PushMessage>) {
@@ -744,7 +767,7 @@ class PollService : Service() {
             .setGroup("batch_messages")
 
         // Summary notification for the group
-        nm.notify(0x7FFFFFFF, builder.build())
+        nm.notify(NotificationDispatcher.notificationId("__batch__"), builder.build())
     }
 
     private fun decodeTopicIcon(icon: String?): Bitmap? {
@@ -782,7 +805,7 @@ class PollService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
 
-        nm.notify("status".hashCode(), builder.build())
+        nm.notify(NotificationDispatcher.notificationId("__status__"), builder.build())
     }
 
     private fun buildServiceNotification(): Notification {

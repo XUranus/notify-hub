@@ -221,7 +221,18 @@ fun MainScreen(
         if (openMessageId != null) {
             val msg = withContext(Dispatchers.IO) { MessageStore.getById(context, openMessageId) }
             if (msg != null) {
-                selectedMessage = msg
+                // Mark it read, as the list-tap path does. Opening from a notification used to only
+                // set selectedMessage, so the message stayed bold and the unread count never
+                // dropped — MessageDetailScreen makes no MessageStore call to compensate.
+                if (!msg.read) {
+                    withContext(Dispatchers.IO) {
+                        try { MessageStore.markAsRead(context, msg.id) }
+                        catch (e: Exception) { AppLogger.e("MainScreen", "Mark read failed", e) }
+                    }
+                    selectedMessage = msg.copy(read = true)
+                } else {
+                    selectedMessage = msg
+                }
             } else {
                 Toast.makeText(context, I18n["msg_deleted"], Toast.LENGTH_SHORT).show()
             }
@@ -294,12 +305,20 @@ fun MainScreen(
         }
     }
 
-    // Auto-clean: run on startup, then every 12 hours
+    // Auto-clean: run on startup, then every 12 hours.
+    //
+    // This effect only exists while MainScreen is composed, and Settings is a sibling screen in
+    // AnimatedContent — so it was cancelled while settings were open, and setting "1 day" with
+    // three months of history deleted nothing now and possibly nothing for twelve hours. Settings
+    // now runs the cleanup directly when the value changes; this loop stays as the periodic sweep.
     LaunchedEffect(Unit) {
         val twelveHours = 12 * 3600_000L
         while (true) {
             val days = ConfigStore.getAutoCleanDays(context)
-            if (days > 0) MessageStore.cleanOldMessages(context, days)
+            if (days > 0) {
+                try { MessageStore.cleanOldMessages(context, days) }
+                catch (e: Exception) { AppLogger.e("MainScreen", "Auto-clean failed", e) }
+            }
             kotlinx.coroutines.delay(twelveHours)
         }
     }

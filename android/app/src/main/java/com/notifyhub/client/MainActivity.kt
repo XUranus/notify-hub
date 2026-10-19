@@ -53,6 +53,9 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
+
+        /** How many times to try re-binding before telling the user. */
+        private const val RECONNECT_ATTEMPTS = 5
     }
 
     private val connection = object : ServiceConnection {
@@ -66,9 +69,39 @@ class MainActivity : ComponentActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             pollService = null
             bound = false
-            AppLogger.d(TAG, "PollService unbound")
+            AppLogger.w(TAG, "PollService unbound — the service died")
+            // Re-bind, and retry on a backoff if it will not come back.
+            //
+            // screenKey prefers "loading" whenever the service is unbound, and nothing used to
+            // retry: startPollService() runs only from onStart, so if the service died while the
+            // app was open the UI sat on a spinner until the app was backgrounded and resumed.
+            // This callback is only invoked for an unexpected loss, so the reconnect here is not
+            // triggered by our own unbind.
+            reconnectJob?.cancel()
+            reconnectJob = lifecycleScope.launch {
+                if (!ConfigStore.isConfigured(this@MainActivity)) return@launch
+                var delayMs = 1_000L
+                repeat(RECONNECT_ATTEMPTS) {
+                    kotlinx.coroutines.delay(delayMs)
+                    try { startForegroundService(Intent(this@MainActivity, PollService::class.java).apply { action = PollService.ACTION_START }) }
+                    catch (e: Exception) { AppLogger.e(TAG, "Service restart failed", e) }
+                    bindPollService()
+                    delayMs = (delayMs * 2).coerceAtMost(30_000L)
+                    if (bound) {
+                        AppLogger.i(TAG, "PollService re-bound after losing it")
+                        return@launch
+                    }
+                }
+                // Give up and surface it, rather than spinning forever.
+                AppLogger.e(TAG, "Could not re-bind PollService after $RECONNECT_ATTEMPTS attempts", null)
+                serviceUnavailable = true
+            }
         }
     }
+
+    /** Set when re-binding has failed, so the UI can offer a retry instead of an endless spinner. */
+    private var serviceUnavailable by mutableStateOf(false)
+    private var reconnectJob: kotlinx.coroutines.Job? = null
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -146,12 +179,28 @@ class MainActivity : ComponentActivity() {
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator()
-                                    Spacer(Modifier.height(16.dp))
-                                    Text(
-                                        I18n["status_connecting"],
-                                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    if (serviceUnavailable) {
+                                        // Re-binding gave up. Say so and offer the retry, rather
+                                        // than spinning forever with no way forward.
+                                        Text(
+                                            I18n["status_service_unavailable"],
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Spacer(Modifier.height(12.dp))
+                                        androidx.compose.material3.Button(onClick = {
+                                            serviceUnavailable = false
+                                            startPollService()
+                                        }) {
+                                            Text(I18n["retry"])
+                                        }
+                                    } else {
+                                        CircularProgressIndicator()
+                                        Spacer(Modifier.height(16.dp))
+                                        Text(
+                                            I18n["status_connecting"],
+                                            color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -228,6 +277,18 @@ class MainActivity : ComponentActivity() {
         AppLogger.d(TAG, "onStop, bound=$bound")
         // Keep binding alive when backgrounded — PollService is a foreground service,
         // unbinding causes screenKey="loading" which destroys MainScreen state on resume.
+    }
+
+    override fun onDestroy() {
+        // Release the binding. It appeared nowhere in the codebase, so the ServiceConnection — an
+        // inner class holding this Activity — was leaked for the process lifetime.
+        reconnectJob?.cancel()
+        if (bound) {
+            try { unbindService(connection) } catch (e: Exception) { AppLogger.w(TAG, "unbindService failed: ${e.message}") }
+            bound = false
+            pollService = null
+        }
+        super.onDestroy()
     }
 
     private fun handleNotificationIntent() {

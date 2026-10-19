@@ -133,78 +133,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     AppLogger.d(TAG, "PollService is running, enqueuing message into debounce pipeline")
                     PollService.enqueueMessages(listOf(pushMsg))
                 } else {
-                    AppLogger.d(TAG, "PollService not running, showing notification directly")
-                    showNotification(msgId, title, body, level, topicIcon)
+                    // The shared dispatcher, which consults the mute setting. This fallback used to
+                    // post regardless of it — precisely when FCM is the only delivery channel.
+                    AppLogger.d(TAG, "PollService not running, dispatching notification directly")
+                    NotificationDispatcher.dispatch(this@MyFirebaseMessagingService, pushMsg)
                 }
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Failed to save FCM message", e)
             }
-        }
-    }
-
-    private fun showNotification(
-        msgId: String,
-        title: String,
-        body: String,
-        level: String,
-        topicIcon: String?
-    ) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val contentIntent = PendingIntent.getActivity(
-            this, msgId.hashCode(),
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("open_message_id", msgId)
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val largeIcon = decodeTopicIcon(topicIcon)
-            ?: BitmapFactory.decodeResource(resources, R.drawable.logo)
-
-        val isHighPriority = level.lowercase() in listOf("error", "critical", "warning", "warn")
-
-        val displayBody = truncateForNotification(body)
-
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID_PUSH)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(title)
-            .setContentText(displayBody)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setLargeIcon(largeIcon)
-            .setContentIntent(contentIntent)
-            .setAutoCancel(true)
-            .setPriority(if (isHighPriority) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
-            .setDefaults(Notification.DEFAULT_ALL)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-
-        if (level.lowercase() in listOf("error", "critical")) {
-            val fullScreenIntent = PendingIntent.getActivity(
-                this, msgId.hashCode() + 10000,
-                Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                },
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            builder.setFullScreenIntent(fullScreenIntent, true)
-        }
-
-        nm.notify(msgId.hashCode(), builder.build())
-    }
-
-    private fun decodeTopicIcon(icon: String?): Bitmap? {
-        if (icon.isNullOrEmpty()) return null
-        return try {
-            val bytes = if (icon.startsWith("data:")) {
-                Base64.decode(icon.substringAfter(","), Base64.DEFAULT)
-            } else {
-                Base64.decode(icon, Base64.DEFAULT)
-            }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "Failed to decode topic icon: ${e.message}")
-            null
         }
     }
 

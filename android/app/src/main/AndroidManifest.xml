@@ -7,7 +7,13 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!--
+      specialUse, not dataSync. This service holds a long-lived push connection, which is not
+      data synchronisation, and on Android 14+ a dataSync foreground service is capped at six
+      hours per day — after which the system stops it, silently ending delivery for a client whose
+      whole purpose is to stay reachable.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application
         android:allowBackup="true"
@@ -30,7 +36,16 @@
         <service
             android:name=".service.PollService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <!--
+              specialUse requires a declared subtype on Android 14+, which is what this app
+              actually does: it keeps a real-time connection open so notifications arrive without
+              the user opening the app.
+            -->
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a real-time push connection open to deliver notifications as they arrive" />
+        </service>
 
         <service
             android:name=".service.MyFirebaseMessagingService"

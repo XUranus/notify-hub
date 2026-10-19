@@ -568,6 +568,8 @@ fun SettingsScreen(
             SettingsSectionHeader(i18n("settings_auto_clean"))
             var cleanMenuExpanded by remember { mutableStateOf(false) }
             val cleanDays = remember { mutableStateOf(ConfigStore.getAutoCleanDays(context)) }
+            // Its own scope, declared here so the dropdown's onClick can reach it.
+            val cleanScope = rememberCoroutineScope()
             val cleanOptions = listOf(
                 0 to i18n("clean_never"),
                 1 to i18n("clean_1day"),
@@ -604,6 +606,23 @@ fun SettingsScreen(
                                 ConfigStore.setAutoCleanDays(context, days)
                                 cleanDays.value = days
                                 cleanMenuExpanded = false
+                                // Apply it now. The sweep in MainScreen only runs while that screen
+                                // is composed and wakes at most every twelve hours, so choosing
+                                // "1 day" with older history present previously deleted nothing.
+                                if (days > 0) {
+                                    cleanScope.launch {
+                                        try {
+                                            val removed = MessageStore.cleanOldMessages(context, days)
+                                            withContext(Dispatchers.Main) {
+                                                Toast.makeText(
+                                                    context,
+                                                    i18n("clean_done").replace("{count}", removed.toString()),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        } catch (e: Exception) { AppLogger.e("Settings", "Auto-clean failed", e) }
+                                    }
+                                }
                             }
                         )
                     }
