@@ -37,11 +37,25 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     lint {
         checkReleaseBuilds = false
     }
+
+    testOptions {
+        // AppLogger writes through android.util.Log, which the JVM test runtime stubs out. Without
+        // this, any pure function that logs on a failure path throws in unit tests.
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+// Room exports its schema here on every build, and the migration test reads it back. Committing
+// the JSON is what makes a schema/entity mismatch a build failure instead of a crash on a user's
+// device after an upgrade.
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {
@@ -97,4 +111,12 @@ dependencies {
     implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")
     implementation("io.noties.markwon:html:4.6.2")
+
+    // Tests
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    // Room's migration harness: asserts every migration chain reaches the entity's schema.
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
 }

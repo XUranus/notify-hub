@@ -106,7 +106,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     topicDisplayName = topicDisplayName,
                     topicDescription = topicDescription,
                     topicIcon = topicIcon,
-                    createdAt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date())
+                    // Emit a real offset-bearing instant. This used to format the device's local
+                    // wall clock with a 'T'-separated pattern and no zone, which the store then
+                    // read as UTC — shifting every FCM message by the device's offset.
+                    createdAt = java.time.OffsetDateTime.now().toString()
                 )
                 val newMessages = MessageStore.save(this@MyFirebaseMessagingService, listOf(pushMsg))
                 AppLogger.d(TAG, "FCM message saved: $msgId (${newMessages.size} new)")

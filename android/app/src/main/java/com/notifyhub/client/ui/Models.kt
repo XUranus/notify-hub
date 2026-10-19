@@ -93,30 +93,27 @@ fun levelColorFor(level: String, inBadge: Boolean): androidx.compose.ui.graphics
     }
 }
 
-fun formatRelativeTime(dateStr: String): String {    return try {
-        val date = try {
-            // ISO 8601 with 'Z' (UTC) — parse as UTC then display in local time
-            val utcFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.getDefault()).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }
-            utcFmt.parse(dateStr.take(19))
-        } catch (_: Exception) {
-            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).parse(dateStr)
-        } ?: return dateStr
-        val now = System.currentTimeMillis()
-        val diff = now - date.time
+private val RELATIVE_DATE_FORMATTER =
+    java.time.format.DateTimeFormatter.ofPattern("MM/dd")
 
-        when {
-            diff < 60_000 -> I18n["time_just_now"]
-            diff < 3_600_000 -> "${(diff / 60_000).toInt()}${I18n["time_minutes_ago"]}"
-            diff < 86_400_000 -> "${(diff / 3_600_000).toInt()}${I18n["time_hours_ago"]}"
-            diff < 2_592_000_000 -> "${(diff / 86_400_000).toInt()}${I18n["time_days_ago"]}"
-            else -> {
-                val outFmt = java.text.SimpleDateFormat("MM/dd", java.util.Locale.getDefault())
-                outFmt.format(date)
-            }
-        }
-    } catch (_: Exception) {
-        dateStr
+fun formatRelativeTime(dateStr: String): String {
+    // Delegates the parse to MessageStore, which handles the offset properly. The old body here
+    // did `utcFmt.parse(dateStr.take(19))`, parsing any timestamp as UTC regardless of the offset
+    // it carried, and allocated three SimpleDateFormats per call — from a per-item loop.
+    val millis = com.notifyhub.client.data.MessageStore.parseTimestampToMillis(dateStr)
+        ?: return dateStr
+    val diff = System.currentTimeMillis() - millis
+
+    // Clock skew or a future-dated message would otherwise render as a negative age.
+    if (diff < 0) return I18n["time_just_now"]
+
+    return when {
+        diff < 60_000 -> I18n["time_just_now"]
+        diff < 3_600_000 -> "${(diff / 60_000).toInt()}${I18n["time_minutes_ago"]}"
+        diff < 86_400_000 -> "${(diff / 3_600_000).toInt()}${I18n["time_hours_ago"]}"
+        diff < 2_592_000_000 -> "${(diff / 86_400_000).toInt()}${I18n["time_days_ago"]}"
+        else -> RELATIVE_DATE_FORMATTER.format(
+            java.time.Instant.ofEpochMilli(millis).atZone(java.time.ZoneId.systemDefault())
+        )
     }
 }

@@ -26,29 +26,54 @@ object MessageStore {
 
     // ── Conversion helpers ──────────────────────────────────────────────────
 
-    /** Normalize ISO 8601 or other time formats to local "yyyy-MM-dd HH:mm:ss" */
-    fun normalizeTimeFormat(dateStr: String): String {
-        return try {
-            val date = try {
-                // ISO 8601 with 'Z' (UTC) — e.g. "2026-07-05T13:59:22.658Z"
-                val utcFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).apply {
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
-                }
-                utcFmt.parse(dateStr.take(19))
-            } catch (_: Exception) {
-                try {
-                    // Already local format
-                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).parse(dateStr)
-                } catch (_: Exception) {
-                    null
-                }
-            } ?: return dateStr
-            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(date)
-        } catch (_: Exception) {
-            AppLogger.w("MessageStore", "Date parse failed for: $dateStr")
-            dateStr
-        }
+    private val LEGACY_TIME_FORMAT = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    private val OUTPUT_TIME_FORMAT = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
+    /**
+     * Parse the formats this app can be handed into a local date-time.
+     *
+     * Offset-aware forms are tried first, so a value that carries `Z` or `+08:00` keeps the
+     * instant it names. That is the fix for a real shift: the old code always parsed the first 19
+     * characters as UTC, while the FCM path formatted the device's *local* wall clock into a
+     * `'Z'`-shaped string — so on UTC+8 every FCM message was stored eight hours in the future and
+     * read as "just now" forever. A timestamp with no offset is now taken as local time, which is
+     * what a bare wall clock actually means.
+     *
+     * minSdk is 26, so java.time is available without desugaring.
+     */
+    private fun parseToLocal(raw: String): java.time.LocalDateTime? {
+        val s = raw.trim()
+        try {
+            return java.time.OffsetDateTime.parse(s)
+                .atZoneSameInstant(java.time.ZoneId.systemDefault())
+                .toLocalDateTime()
+        } catch (_: Exception) { }
+        // Offset-less ISO 8601, e.g. "2026-07-05T13:59:22.658"
+        try { return java.time.LocalDateTime.parse(s) } catch (_: Exception) { }
+        // Legacy local wall clock, e.g. "2026-07-05 13:59:22"
+        try { return java.time.LocalDateTime.parse(s, LEGACY_TIME_FORMAT) } catch (_: Exception) { }
+        return null
     }
+
+    /** Normalize any accepted time format to the local "yyyy-MM-dd HH:mm:ss" we store. */
+    fun normalizeTimeFormat(dateStr: String): String {
+        val local = parseToLocal(dateStr)
+        if (local == null) {
+            AppLogger.w("MessageStore", "Date parse failed for: $dateStr")
+            return dateStr
+        }
+        return local.format(OUTPUT_TIME_FORMAT)
+    }
+
+    /**
+     * The same parse as epoch milliseconds, for relative-time display.
+     * Returns null when the string is not a timestamp this app understands.
+     */
+    fun parseTimestampToMillis(dateStr: String): Long? =
+        parseToLocal(dateStr)
+            ?.atZone(java.time.ZoneId.systemDefault())
+            ?.toInstant()
+            ?.toEpochMilli()
 
     fun PushMessage.toEntity(): MessageEntity = MessageEntity(
         id = id,
@@ -293,9 +318,11 @@ object MessageStore {
 
     suspend fun cleanOldMessages(context: Context, days: Int): Int {
         if (days <= 0) return 0
-        val cal = Calendar.getInstance()
-        cal.add(Calendar.DAY_OF_YEAR, -days)
-        val cutoff = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(cal.time)
+        // Built from the same formatter that writes receivedAt, so the lexicographic
+        // `received_at < cutoff` comparison in the DAO compares like with like.
+        val cutoff = java.time.LocalDateTime.now()
+            .minusDays(days.toLong())
+            .format(OUTPUT_TIME_FORMAT)
         val count = AppDatabase.getInstance(context).messageDao().deleteOlderThan(cutoff)
         AppLogger.i(TAG, "Cleaned $count messages older than $days days")
         return count

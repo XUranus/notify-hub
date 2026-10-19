@@ -35,8 +35,13 @@ android/.cxx/
 *.aab
 
 # Runtime data
-data/
-crates/data/
+# Enumerated rather than a bare `data/`: that pattern matches any directory named `data` at any
+# depth, so it also swallowed android/app/src/**/com/notifyhub/client/data/ — which is how the
+# Android data package came to be missing from the repo the first time (see 210948f), and how it
+# silently ignored every new file added under it since. `/data/` and `crates/data/` are covered
+# below; `web/data/` is the third runtime location.
+/web/data/
+/crates/data/
 
 # Docker build artifacts
 deploy/frontend-dist/
