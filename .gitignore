@@ -34,6 +34,12 @@ android/.cxx/
 *.apk
 *.aab
 
+# Signing material. Never commit a keystore: it is the one artifact that cannot be
+# regenerated, and anyone holding it can ship updates as this app.
+*.jks
+*.keystore
+keystore.properties
+
 # Runtime data
 # Enumerated rather than a bare `data/`: that pattern matches any directory named `data` at any
 # depth, so it also swallowed android/app/src/**/com/notifyhub/client/data/ — which is how the
