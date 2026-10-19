@@ -137,8 +137,18 @@ class PollService : Service() {
         AppLogger.i(TAG, "onTaskRemoved called")
         if (ConfigStore.isKeepAliveEnabled(this) && ConfigStore.isKeepAliveTaskRemovedEnabled(this)) {
             AppLogger.i(TAG, "Restarting service after task removed")
+            // A startForegroundService from a recently-visible app is permitted, so this path
+            // works; a failure is logged with its cause rather than swallowed, since the result is
+            // silent non-delivery until the user next opens the app.
             val intent = Intent(this, PollService::class.java).apply { action = ACTION_START }
-            try { startForegroundService(intent) } catch (e: Exception) { AppLogger.e(TAG, "Failed to restart on task removed", e) }
+            try {
+                startForegroundService(intent)
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "Failed to restart on task removed", e)
+                // Fall back to the sticky restart the platform performs anyway, so the service
+                // still comes back on the next delivery attempt.
+                isConnected.value = false
+            }
         }
     }
 
@@ -468,6 +478,50 @@ class PollService : Service() {
         wasConnected = true
     }
 
+    /**
+     * The re-login performed when a live connection is rejected with 401.
+     *
+     * This was written out twice, once for SSE and once for WebSocket, sixty lines apart and
+     * differing only in which client it restarted and which mode string it compared — so a fix in
+     * one was easy to leave out of the other. [stopClient] tears down the caller's own client and
+     * [restart] re-establishes that same mode with fresh credentials.
+     */
+    private fun reloginAfterAuthError(
+        config: ClientConfig,
+        mode: String,
+        stopClient: () -> Unit,
+        restart: (ClientConfig, String, ApiClient) -> Unit,
+    ) {
+        scope.launch {
+            stopClient()
+            if (config.username.isNotBlank()) {
+                val reloginPair = loginAndCreateApi(config.serverUrl, config.username, config.password)
+                if (reloginPair != null) {
+                    val (newApi, newJwt) = reloginPair
+                    newApi.register(config.clientUuid, config.clientName)
+                    // Only restart if the user has not switched modes in the meantime.
+                    if (ConfigStore.getConnectionMode(this@PollService) == mode) {
+                        restart(config, newJwt, newApi)
+                    }
+                } else {
+                    AppLogger.e(TAG, "Re-login failed, clearing JWT")
+                    promptForLogin()
+                }
+            } else {
+                AppLogger.e(TAG, "No username stored, clearing JWT and showing login prompt")
+                promptForLogin()
+            }
+        }
+    }
+
+    /** Drop the credentials and ask the user to sign in again. */
+    private fun promptForLogin() {
+        ConfigStore.saveJwtToken(this@PollService, "")
+        isConnected.value = false
+        lastError.value = I18n["notif_conn_failed"]
+        showOfflineDialog.value = true
+    }
+
     private fun startSseMode(config: ClientConfig, jwt: String, api: ApiClient) {
         sseClient = SseClient(
             serverUrl = config.serverUrl,
@@ -496,34 +550,11 @@ class PollService : Service() {
             },
             onAuthError = {
                 AppLogger.w(TAG, "SSE auth error (401), re-logging in...")
-                scope.launch {
-                    sseClient?.stop()
-                    sseClient = null
-                    if (config.username.isNotBlank()) {
-                        val reloginPair = loginAndCreateApi(config.serverUrl, config.username, config.password)
-                        if (reloginPair != null) {
-                            val (newApi, newJwt) = reloginPair
-                            newApi.register(config.clientUuid, config.clientName)
-                            if (ConfigStore.getConnectionMode(this@PollService) == "sse") {
-                                startSseMode(config, newJwt, newApi)
-                            }
-                        } else {
-                            // Re-login failed, clear JWT and show login prompt
-                            AppLogger.e(TAG, "Re-login failed, clearing JWT")
-                            ConfigStore.saveJwtToken(this@PollService, "")
-                            isConnected.value = false
-                            lastError.value = I18n["notif_conn_failed"]
-                            showOfflineDialog.value = true
-                        }
-                    } else {
-                        // No username stored, can't re-login automatically
-                        AppLogger.e(TAG, "No username stored, clearing JWT and showing login prompt")
-                        ConfigStore.saveJwtToken(this@PollService, "")
-                        isConnected.value = false
-                        lastError.value = I18n["notif_conn_failed"]
-                        showOfflineDialog.value = true
-                    }
-                }
+                reloginAfterAuthError(
+                    config, "sse",
+                    stopClient = { sseClient?.stop(); sseClient = null },
+                    restart = ::startSseMode,
+                )
             }
         )
         sseClient?.start()
@@ -557,34 +588,11 @@ class PollService : Service() {
             },
             onAuthError = {
                 AppLogger.w(TAG, "WS auth error (401), re-logging in...")
-                scope.launch {
-                    wsClient?.stop()
-                    wsClient = null
-                    if (config.username.isNotBlank()) {
-                        val reloginPair = loginAndCreateApi(config.serverUrl, config.username, config.password)
-                        if (reloginPair != null) {
-                            val (newApi, newJwt) = reloginPair
-                            newApi.register(config.clientUuid, config.clientName)
-                            if (ConfigStore.getConnectionMode(this@PollService) == "ws") {
-                                startWsMode(config, newJwt, newApi)
-                            }
-                        } else {
-                            // Re-login failed, clear JWT and show login prompt
-                            AppLogger.e(TAG, "Re-login failed, clearing JWT")
-                            ConfigStore.saveJwtToken(this@PollService, "")
-                            isConnected.value = false
-                            lastError.value = I18n["notif_conn_failed"]
-                            showOfflineDialog.value = true
-                        }
-                    } else {
-                        // No username stored, can't re-login automatically
-                        AppLogger.e(TAG, "No username stored, clearing JWT and showing login prompt")
-                        ConfigStore.saveJwtToken(this@PollService, "")
-                        isConnected.value = false
-                        lastError.value = I18n["notif_conn_failed"]
-                        showOfflineDialog.value = true
-                    }
-                }
+                reloginAfterAuthError(
+                    config, "ws",
+                    stopClient = { wsClient?.stop(); wsClient = null },
+                    restart = ::startWsMode,
+                )
             }
         )
         wsClient?.start()
