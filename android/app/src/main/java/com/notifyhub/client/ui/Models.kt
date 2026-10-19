@@ -39,8 +39,61 @@ fun groupByTopic(messages: List<LocalMessage>): List<TopicGroup> {
     }.sortedWith(compareByDescending<TopicGroup> { it.topicId != null }.thenByDescending { it.messages.firstOrNull()?.receivedAt ?: "" })
 }
 
-fun formatRelativeTime(dateStr: String): String {
-    return try {
+/**
+ * The one level-to-colour mapping for the whole app.
+ *
+ * There used to be three copies that disagreed: one mapped WARN to amber and had a DEBUG branch,
+ * another mapped WARN to tertiary and had none, so a message's avatar border and its level badge
+ * could show different colours for the same value and DEBUG fell through to the neutral colour.
+ *
+ * [inBadge] only picks the WARN colour: a badge sits on a tinted surface where tertiary reads
+ * better, while the amber used for borders is unreadable there. Every other level is the same
+ * in both placements.
+ */
+/**
+ * Open a message's URL in whatever app handles it, refusing anything that is not web.
+ *
+ * The URL comes from whoever sent the message, and it was handed straight to ACTION_VIEW. A
+ * `content://` or `file://` value resolves on Android and would have been passed to a third-party
+ * handler, which is a way to hand an app's private files to an arbitrary viewer. Only http and
+ * https are followed.
+ */
+fun openMessageUrl(context: android.content.Context, url: String) {
+    val scheme = runCatching { android.net.Uri.parse(url).scheme?.lowercase() }.getOrNull()
+    if (scheme != "http" && scheme != "https") {
+        android.widget.Toast.makeText(
+            context,
+            com.notifyhub.client.data.I18n["msg_url_blocked"],
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+        return
+    }
+    try {
+        context.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+        )
+    } catch (_: android.content.ActivityNotFoundException) {
+        android.widget.Toast.makeText(
+            context,
+            com.notifyhub.client.data.I18n["msg_url_no_handler"],
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+    }
+}
+
+@androidx.compose.runtime.Composable
+fun levelColorFor(level: String, inBadge: Boolean): androidx.compose.ui.graphics.Color {
+    return when (level.uppercase()) {
+        "ERROR" -> androidx.compose.material3.MaterialTheme.colorScheme.error
+        "WARN", "WARNING" ->
+            if (inBadge) androidx.compose.material3.MaterialTheme.colorScheme.tertiary
+            else androidx.compose.ui.graphics.Color(0xFFF59E0B)
+        "DEBUG" -> androidx.compose.material3.MaterialTheme.colorScheme.tertiary
+        else -> androidx.compose.material3.MaterialTheme.colorScheme.primary
+    }
+}
+
+fun formatRelativeTime(dateStr: String): String {    return try {
         val date = try {
             // ISO 8601 with 'Z' (UTC) — parse as UTC then display in local time
             val utcFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.getDefault()).apply {

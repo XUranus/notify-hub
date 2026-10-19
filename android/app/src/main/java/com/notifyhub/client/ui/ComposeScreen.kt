@@ -144,6 +144,24 @@ fun ComposeScreen(
     var formatExpanded by remember { mutableStateOf(false) }
     var clientMenuExpanded by remember { mutableStateOf(false) }
 
+    // One key per composed message, regenerated whenever the draft is cleared. The server
+    // deduplicates on it, so a double-tap on Send cannot deliver the same message twice.
+    var idempotencyKey by remember { mutableStateOf(java.util.UUID.randomUUID().toString()) }
+
+    /** Drop the draft after a successful send, so reopening the composer starts empty. */
+    fun clearDraft() {
+        subject = ""
+        body = ""
+        tags.clear()
+        tagInput = ""
+        url = ""
+        priority = 0
+        format = "text"
+        attachmentName = ""
+        attachmentUrl = ""
+        idempotencyKey = java.util.UUID.randomUUID().toString()
+    }
+
     // Load clients when channel is push
     LaunchedEffect(channel) {
         if (channel == "push" && !clientsLoaded) {
@@ -168,7 +186,10 @@ fun ComposeScreen(
 
         scope.launch {
             isUploading = true
-            val result = withContext(Dispatchers.IO) {
+            // Same try/finally as the send path: a cancellation thrown by withContext must still
+            // clear the flag, or the upload button stays spinning and disabled forever.
+            val result = try {
+                withContext(Dispatchers.IO) {
                 try {
                     val api = ApiClient(config.serverUrl, config.jwtToken)
 
@@ -222,7 +243,9 @@ fun ComposeScreen(
                     Result.failure(e)
                 }
             }
-            isUploading = false
+            } finally {
+                isUploading = false
+            }
             result.fold(
                 onSuccess = { data ->
                     val url = data["url"]?.toString() ?: ""
@@ -714,24 +737,36 @@ fun ComposeScreen(
 
                     isSending = true
                     scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            ApiClient(config.serverUrl, config.jwtToken).send(
-                                channel = channel,
-                                to = toValue,
-                                subject = subject.ifBlank { null },
-                                body = body.ifBlank { null },
-                                tags = tags.toList().ifEmpty { null },
-                                priority = if (priority > 0) priority else null,
-                                url = url.ifBlank { null },
-                                format = if (format != "text") format else null,
-                                attachmentName = attachmentName.ifBlank { attachmentUrl.split("/").lastOrNull() },
-                                attachmentUrl = attachmentUrl.ifBlank { null },
-                            )
+                        // try/finally, and cancellation is rethrown rather than swallowed: the flag
+                        // reset used to sit after withContext, so a cancellation thrown by
+                        // withContext itself skipped it and left the button spinning and disabled
+                        // with no error shown.
+                        val result = try {
+                            withContext(Dispatchers.IO) {
+                                ApiClient(config.serverUrl, config.jwtToken).send(
+                                    channel = channel,
+                                    to = toValue,
+                                    subject = subject.ifBlank { null },
+                                    body = body.ifBlank { null },
+                                    tags = tags.toList().ifEmpty { null },
+                                    priority = if (priority > 0) priority else null,
+                                    url = url.ifBlank { null },
+                                    format = if (format != "text") format else null,
+                                    idempotencyKey = idempotencyKey,
+                                    attachmentName = attachmentName.ifBlank { attachmentUrl.split("/").lastOrNull() },
+                                    attachmentUrl = attachmentUrl.ifBlank { null },
+                                )
+                            }
+                        } finally {
+                            isSending = false
                         }
-                        isSending = false
                         result.fold(
                             onSuccess = {
                                 Toast.makeText(context, i18n("compose_sent"), Toast.LENGTH_SHORT).show()
+                                // Clear before leaving: the compose subtree stays in composition
+                                // behind the list, so remembered fields survived and a second
+                                // visit showed the previous message ready to be sent again.
+                                clearDraft()
                                 onBack()
                             },
                             onFailure = { err ->

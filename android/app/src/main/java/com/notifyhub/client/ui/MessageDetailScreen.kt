@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -145,12 +146,7 @@ fun MessageDetailScreen(
             // Title with avatar and copy button
             val hasTitle = msg.title.isNotBlank()
             val displayTitle = if (hasTitle) msg.title else I18n["untitled"]
-            val levelColor = when (msg.level.uppercase()) {
-                "ERROR" -> MaterialTheme.colorScheme.error
-                "WARN", "WARNING" -> Color(0xFFF59E0B)
-                "DEBUG" -> MaterialTheme.colorScheme.tertiary
-                else -> MaterialTheme.colorScheme.primary
-            }
+            val levelColor = levelColorFor(msg.level, inBadge = false)
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -208,11 +204,7 @@ fun MessageDetailScreen(
                 )
 
                 // Level badge
-                val levelColor = when (msg.level.uppercase()) {
-                    "ERROR" -> MaterialTheme.colorScheme.error
-                    "WARN", "WARNING" -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.primary
-                }
+                val levelColor = levelColorFor(msg.level, inBadge = true)
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = levelColor.copy(alpha = 0.1f)
@@ -233,7 +225,7 @@ fun MessageDetailScreen(
                 OutlinedButton(
                     onClick = {
                         try {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(msg.url)))
+                            openMessageUrl(context, msg.url)
                         } catch (_: Exception) {
                             Toast.makeText(context, "Invalid URL", Toast.LENGTH_SHORT).show()
                         }
@@ -485,12 +477,25 @@ private fun HtmlText(body: String) {
         }
     }
 
+    val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
     if (spanned != null) {
-        Text(
-            text = spanned.toString(),
-            fontSize = 14.sp,
-            lineHeight = 22.sp,
-            color = MaterialTheme.colorScheme.onSurface
+        // Host a TextView and hand it the Spanned itself. Rendering spanned.toString() threw the
+        // spans away, so every tag was stripped and every <a href> became inert text, while
+        // markdown links worked (Markwon sets a LinkMovementMethod) and users read the difference
+        // as a bug. A TextView with a movement method keeps both the styling and the links.
+        androidx.compose.ui.viewinterop.AndroidView(
+            factory = { ctx ->
+                android.widget.TextView(ctx).apply {
+                    movementMethod = android.text.method.LinkMovementMethod.getInstance()
+                    setLineSpacing(0f, 1.35f)
+                    textSize = 14f
+                    setTextIsSelectable(true)
+                }
+            },
+            update = { tv ->
+                tv.setTextColor(textColor)
+                tv.text = spanned
+            }
         )
     } else {
         Text(
@@ -588,21 +593,21 @@ private fun highlightJson(json: String): androidx.compose.ui.text.AnnotatedStrin
                 builder.pop()
             }
             // Boolean true
-            json.substring(i).startsWith("true") -> {
+            json.startsWithAt(i, "true") -> {
                 builder.pushStyle(androidx.compose.ui.text.SpanStyle(color = booleanColor))
                 builder.append("true")
                 builder.pop()
                 i += 4
             }
             // Boolean false
-            json.substring(i).startsWith("false") -> {
+            json.startsWithAt(i, "false") -> {
                 builder.pushStyle(androidx.compose.ui.text.SpanStyle(color = booleanColor))
                 builder.append("false")
                 builder.pop()
                 i += 5
             }
             // Null
-            json.substring(i).startsWith("null") -> {
+            json.startsWithAt(i, "null") -> {
                 builder.pushStyle(androidx.compose.ui.text.SpanStyle(color = nullColor))
                 builder.append("null")
                 builder.pop()
@@ -639,6 +644,18 @@ private fun highlightJson(json: String): androidx.compose.ui.text.AnnotatedStrin
         }
     }
     return builder.toAnnotatedString()
+}
+
+/**
+ * Bounds-checked prefix test at an offset.
+ *
+ * `json.substring(i).startsWith("true")` allocated a copy of the whole remaining string for every
+ * character that was not a digit, quote or bracket, which made highlighting a large body quadratic
+ * on the main thread.
+ */
+private fun String.startsWithAt(index: Int, prefix: String): Boolean {
+    if (index + prefix.length > length) return false
+    return regionMatches(index, prefix, 0, prefix.length)
 }
 
 private fun findEndQuote(str: String, start: Int): Int {

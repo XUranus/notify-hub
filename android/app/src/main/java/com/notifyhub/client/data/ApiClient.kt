@@ -215,6 +215,7 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         priority: Int? = null,
         url: String? = null,
         format: String? = null,
+        idempotencyKey: String? = null,
         attachmentName: String? = null,
         attachmentUrl: String? = null,
     ): Result<String> {
@@ -228,6 +229,8 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         priority?.let { payload["priority"] = it }
         url?.let { payload["url"] = it }
         format?.let { payload["format"] = it }
+        // The server deduplicates on this key, so a double-tap cannot deliver twice.
+        idempotencyKey?.let { payload["idempotencyKey"] = it }
         if (attachmentName != null) {
             val att = mutableMapOf<String, Any>("name" to attachmentName)
             attachmentUrl?.let { att["url"] = it }

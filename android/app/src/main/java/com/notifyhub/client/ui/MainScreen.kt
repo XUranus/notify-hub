@@ -103,6 +103,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
@@ -232,6 +233,17 @@ fun MainScreen(
     var viewMode by remember { mutableStateOf(ConfigStore.getViewMode(context)) }
     var topicDetailKey by remember { mutableStateOf<String?>(null) }
 
+    // A selection only means something against the list it was made on. When the visible set
+    // changes underneath it (filter, query, view mode, or opening and closing a topic), drop it:
+    // otherwise "Delete (N selected)" reaches messages the user cannot see. Declared here rather
+    // than reusing exitSelectionMode(), which is a local function defined further down the body.
+    LaunchedEffect(currentFilter, searchQuery, viewMode, topicDetailKey) {
+        if (selectionMode) {
+            selectionMode = false
+            selectedIds.clear()
+        }
+    }
+
     // Snackbar state for undo
     val snackbarHostState = remember { SnackbarHostState() }
     var lastDeletedMessage by remember { mutableStateOf<LocalMessage?>(null) }
@@ -259,13 +271,18 @@ fun MainScreen(
 
     // Start timeout timer when not connected
     LaunchedEffect(isConnected, isOfflineMode) {
-        if (!isConnected && !isOfflineMode) {
-            connectionStartTime = System.currentTimeMillis()
+        // Clear first: entering offline mode must withdraw the dialog, and the old code only
+        // reset the flag while `!isOfflineMode`, so choosing "Offline mode" left the dialog up
+        // forever and the cached message list unreachable.
+        if (isConnected || isOfflineMode) {
             hasTimedOut = false
-            kotlinx.coroutines.delay(5000)
-            if (!isConnected && !isOfflineMode) {
-                hasTimedOut = true
-            }
+            return@LaunchedEffect
+        }
+        connectionStartTime = System.currentTimeMillis()
+        hasTimedOut = false
+        kotlinx.coroutines.delay(5000)
+        if (!isConnected && !isOfflineMode) {
+            hasTimedOut = true
         }
     }
 
@@ -361,6 +378,17 @@ fun MainScreen(
 
     val slideSpec = tween<androidx.compose.animation.ContentTransform>(300)
 
+    // The whole screen (list and detail alike) sits in one Box so the undo snackbar outlives a
+    // detail open. Its host used to live inside the Scaffold below, which the AnimatedContent
+    // disposes when a message opens, making a pending undo invisible and unrecoverable.
+    androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
+
+    // Undo snackbar host for the detail view, which has no Scaffold of its own.
+    SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier.align(Alignment.BottomCenter)
+    )
+
     AnimatedContent(
         targetState = selectedMessage?.id,
         transitionSpec = {
@@ -379,8 +407,7 @@ fun MainScreen(
             onBack = { selectedMessage = null },
             onDownload = { url, filename ->
                 try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    context.startActivity(intent)
+                    openMessageUrl(context, url)
                 } catch (_: Exception) {
                     Toast.makeText(context, "Cannot open URL", Toast.LENGTH_SHORT).show()
                 }
@@ -389,7 +416,9 @@ fun MainScreen(
     } else {
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        // The host is hoisted to the top level of this screen (see the Box above), so it is not
+        // disposed when the detail view replaces the list.
+        snackbarHost = {},
         floatingActionButton = {
             Column(
                 horizontalAlignment = Alignment.End,
@@ -476,15 +505,18 @@ fun MainScreen(
                 },
                 actions = {
                     if (selectionMode) {
+                        // Derive the same test the icon uses, so the icon and the click can never
+                        // disagree. Without the isNotEmpty guard, an emptied filter made the click
+                        // "select all" on a list of zero and clear a live selection instead.
+                        val allSelected = selectedIds.size == filtered.size && filtered.isNotEmpty()
                         IconButton(onClick = {
-                            if (selectedIds.size == filtered.size) {
+                            if (allSelected) {
                                 selectedIds.clear()
                             } else {
                                 selectedIds.clear()
                                 selectedIds.addAll(filtered.map { it.id })
                             }
                         }) {
-                            val allSelected = selectedIds.size == filtered.size && filtered.isNotEmpty()
                             Icon(
                                 Icons.Default.SelectAll,
                                 contentDescription = i18n("select_all"),
@@ -501,7 +533,12 @@ fun MainScreen(
                     } else {
                         val isWideScreen = LocalConfiguration.current.screenWidthDp >= 600
 
-                        IconButton(onClick = { showSearch = !showSearch }) {
+                        IconButton(onClick = {
+                            // Hiding the box has to drop the query too: it kept filtering the
+                            // list with nothing on screen to say why it looked short.
+                            if (showSearch) searchQuery = ""
+                            showSearch = !showSearch
+                        }) {
                             Icon(Icons.Default.Search, contentDescription = i18n("search"))
                         }
 
@@ -747,6 +784,18 @@ fun MainScreen(
                                 )
                             }
                         }
+                        // Entry point for the delete-topic dialog. It was reachable only through
+                        // showDeleteTopicConfirm, which nothing ever set true. Only offered for a
+                        // real topic: "__no_topic__" is a local grouping of untopiced messages.
+                        if (topicGroup.topicId != null) {
+                            IconButton(onClick = { showDeleteTopicConfirm = true }) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = I18n["delete_topic"],
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -801,13 +850,21 @@ fun MainScreen(
                         val topicDesc = group.topicDescription ?: ""
                         val preview = latest.body.ifBlank { latest.title }.take(TOPIC_PREVIEW_MAX_CHARS)
 
+                        // The dismiss state is remembered with no keys, so its confirmValueChange
+                        // lambda is the one created on this row's first composition and is never
+                        // replaced (verified against Material3 1.3.1: the field is final with no
+                        // setter). Read the group through rememberUpdatedState, or the delete would
+                        // use a snapshot taken before any messages that arrived since.
+                        val latestGroup = rememberUpdatedState(group)
+                        val latestDisplayName = rememberUpdatedState(displayName)
                         val dismissState = rememberSwipeToDismissBoxState(
                             confirmValueChange = { value ->
                                 when (value) {
                                     SwipeToDismissBoxValue.EndToStart -> {
+                                        val messagesToDelete = latestGroup.value.messages.toList()
+                                        val topicNameForUndo = latestDisplayName.value
                                         scope.launch {
-                                            val messagesToDelete = group.messages.toList()
-                                            lastDeletedTopicName = displayName
+                                            lastDeletedTopicName = topicNameForUndo
                                             // Delay to let dismiss animation finish before list recomposes
                                             kotlinx.coroutines.delay(300)
                                             MessageStore.deleteByIds(context, messagesToDelete.map { it.id })
@@ -921,7 +978,7 @@ fun MainScreen(
                                         val targetId = targetItem.key as String
                                         if (targetId != rangeSelectPrevId) {
                                             rangeSelectPrevId = targetId
-                                            selectRange(filtered, rangeSelectStartId!!, targetId)
+                                            rangeSelectStartId?.let { selectRange(filtered, it, targetId) }
                                         }
                                     }
                                 },
@@ -1025,7 +1082,7 @@ fun MainScreen(
                                 onDoubleClick = {
                                     if (!msg.url.isNullOrEmpty()) {
                                         try {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(msg.url)))
+                                            openMessageUrl(context, msg.url)
                                         } catch (_: Exception) {
                                             Toast.makeText(context, "Invalid URL", Toast.LENGTH_SHORT).show()
                                         }
@@ -1070,11 +1127,15 @@ fun MainScreen(
                                     } ?: visibleItems.lastOrNull { item ->
                                         listTopPx + item.offset <= fingerY
                                     }
-                                    if (targetItem != null && targetItem.key is String) {
+                                    // Range selections are resolved against the list actually on
+                                    // screen (topic-filtered), not the global message list, so a
+                                    // drag inside a topic can never sweep in other topics' messages.
+                                    val rangeAnchor = rangeSelectStartId
+                                    if (targetItem != null && targetItem.key is String && rangeAnchor != null) {
                                         val targetId = targetItem.key as String
                                         if (targetId != rangeSelectPrevId) {
                                             rangeSelectPrevId = targetId
-                                            selectRange(filtered, rangeSelectStartId!!, targetId)
+                                            selectRange(displayMessages, rangeAnchor, targetId)
                                         }
                                     }
                                 },
@@ -1185,7 +1246,7 @@ fun MainScreen(
                                 onDoubleClick = {
                                     if (!msg.url.isNullOrEmpty()) {
                                         try {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(msg.url)))
+                                            openMessageUrl(context, msg.url)
                                         } catch (_: Exception) {
                                             Toast.makeText(context, "Invalid URL", Toast.LENGTH_SHORT).show()
                                         }
@@ -1342,6 +1403,7 @@ fun MainScreen(
 
     } // else (not detail)
     } // AnimatedContent
+    } // Box (hosts the undo snackbar above list and detail alike)
 }
 
 @Composable
@@ -1398,12 +1460,7 @@ private fun MessageItem(
         else -> MaterialTheme.colorScheme.surface
     }
 
-    val levelColor = when (msg.level.uppercase()) {
-        "ERROR" -> MaterialTheme.colorScheme.error
-        "WARN", "WARNING" -> Color(0xFFF59E0B)
-        "DEBUG" -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.primary
-    }
+    val levelColor = levelColorFor(msg.level, inBadge = false)
 
     Row(
         modifier = Modifier
@@ -1536,12 +1593,7 @@ private fun MessageCard(
     onLongClick: () -> Unit,
     onDoubleClick: () -> Unit,
 ) {
-    val levelColor = when (msg.level.uppercase()) {
-        "ERROR" -> MaterialTheme.colorScheme.error
-        "WARN", "WARNING" -> Color(0xFFF59E0B)
-        "DEBUG" -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.primary
-    }
+    val levelColor = levelColorFor(msg.level, inBadge = false)
 
     val cardBg = when {
         selectionMode && isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
@@ -1660,6 +1712,17 @@ private fun MessageCard(
                 "markdown" -> MarkdownText(
                     body = msg.body,
                     maxLines = 20
+                )
+                // html and json were offered by the composer and rendered in the detail screen
+                // but fell through to plain text here, so a sent JSON payload looked like a wall
+                // of text in the list. Show the body as-is, monospaced for json.
+                "json" -> Text(
+                    msg.body,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Normal,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+
                 )
                 else -> Text(
                     msg.body,
