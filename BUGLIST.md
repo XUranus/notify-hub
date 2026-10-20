@@ -175,3 +175,19 @@ Error: The process '.../cmdline-tools/16.0/bin/sdkmanager' failed with exit code
 **Affected:** The `release` job.
 
 **Status:** Open — worked around, not fixed.
+
+## Window renders fully transparent — components appear only under the cursor (post-v0.6.2)
+
+**Symptom:** The docked sidebar window is invisible on the real desktop: the wallpaper shows through the entire window, and message rows briefly appear only where the mouse cursor passes (hover damage). The window is there — `toggle done: is_visible=true` in the log, `xdotool` finds it at its dock position — but nothing of the page reaches the screen. Software rendering (Xvfb, no compositor) is unaffected: the same binary paints the full UI correctly.
+
+**Root Cause:** Not a commit regression, despite appearances. The last desktop UI change (`e4cea5e`, font-size rem conversion) landed Oct 3 and was used normally all that morning under webkit2gtk-4.1 **2.52.6**. On **Oct 16** a system upgrade moved webkit2gtk-4.1 to **2.54.1** (same batch: mesa 26.2.4, kwin 6.8, glib2 2.90). With `transparent: true` in `tauri.conf.json`, the window uses an ARGB visual, and under webkit2gtk 2.54.1 + XWayland + KWin 6.8 the webview's composited output never reaches the screen except for locally damaged regions — exactly the "invisible until hover" symptom. The RGB (non-transparent) path is unaffected.
+
+Confirmed by isolated repro on the real display (fresh `HOME`, current binary): the window is fully transparent in a KWin compositor screenshot (`spectacle`), while the identical binary under Xvfb renders fine. `WEBKIT_DISABLE_DMABUF_RENDERER=1` and `WEBKIT_DISABLE_COMPOSITING_MODE=1` do **not** help — tested, window stays transparent.
+
+**Fix:** Set `"transparent": false` in `desktop/tauri.conf.json`. The window is a plain rectangle (no rounded corners, no window shadow — `set_shadow(false)` was already called), and the page paints its own opaque background (`body { background: var(--bg) }`), so transparency had no visual purpose; it only routed rendering through the broken ARGB compositing path.
+
+**Debugging gotcha:** `import -window` / `xwd` on the GL-backed XWayland window returns near-black regardless of what the user sees — use the compositor's own screenshot (`spectacle -b -n` on KDE Wayland) to capture what is actually on screen. And when blaming "recent commits", check `pacman -Qi <lib> | grep Install Date` before believing the timeline: a two-week-old commit that worked when it landed is not the regression.
+
+**Affected:** Desktop client on Linux with webkit2gtk 2.54.1 (XWayland + KWin 6.8, Arch upgrade of 2026-10-16). macOS/Windows use WebView2/WKWebView and are unaffected.
+
+**Status:** Fixed in working tree (tauri.conf.json `transparent: false`), verified on the real display — full window paints again.
