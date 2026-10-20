@@ -5,11 +5,11 @@ use tokio::time::{sleep, Duration};
 use crate::config::Config;
 
 /// Start the cleanup scheduler (runs every hour)
-pub async fn start(pool: SqlitePool, _config: Arc<Config>) {
+pub async fn start(pool: SqlitePool, config: Arc<Config>) {
     tracing::info!("[cleanup] Starting cleanup scheduler");
 
     // Run immediately on startup
-    if let Err(e) = run_cleanup(&pool).await {
+    if let Err(e) = run_cleanup(&pool, &config).await {
         tracing::error!("[cleanup] Initial cleanup error: {e}");
     }
 
@@ -17,21 +17,21 @@ pub async fn start(pool: SqlitePool, _config: Arc<Config>) {
         // Run cleanup every hour
         sleep(Duration::from_secs(3600)).await;
 
-        if let Err(e) = run_cleanup(&pool).await {
+        if let Err(e) = run_cleanup(&pool, &config).await {
             tracing::error!("[cleanup] Error: {e}");
         }
     }
 }
 
-async fn run_cleanup(pool: &SqlitePool) -> anyhow::Result<()> {
+async fn run_cleanup(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> {
     let now = chrono::Utc::now().timestamp();
     let started_at = now;
 
     tracing::info!("[cleanup] Starting cleanup run");
 
     // 1. Clean up expired attachments
-    let expired_files: Vec<(String,)> = sqlx::query_as(
-        "SELECT filename FROM attachments WHERE expires_at IS NOT NULL AND expires_at <= ?"
+    let expired_files: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT filename, user_id FROM attachments WHERE expires_at IS NOT NULL AND expires_at <= ?"
     )
     .bind(now)
     .fetch_all(pool)
@@ -39,8 +39,16 @@ async fn run_cleanup(pool: &SqlitePool) -> anyhow::Result<()> {
 
     let expired_attachments = expired_files.len() as i64;
 
-    for (filename,) in &expired_files {
-        let path = std::path::Path::new("data/uploads").join(filename);
+    for (filename, owner_id) in &expired_files {
+        // Files live under uploads/{user_id}/ (the path the upload route writes to), not
+        // directly under the upload root — and the root comes from configuration rather
+        // than a hardcoded "data/uploads". Deleting from the wrong path left every expired
+        // file on disk forever while its DB row disappeared.
+        let path = config.upload_dir.join(owner_id.unwrap_or(0).to_string()).join(filename);
+        if !path.starts_with(&config.upload_dir) {
+            tracing::warn!("[cleanup] Refusing to delete {filename}: path escapes upload dir");
+            continue;
+        }
         if path.exists() {
             if let Err(e) = tokio::fs::remove_file(&path).await {
                 tracing::warn!("[cleanup] Failed to delete file {filename}: {e}");
@@ -65,6 +73,15 @@ async fn run_cleanup(pool: &SqlitePool) -> anyhow::Result<()> {
     let old_push = now - 604800;
     sqlx::query("DELETE FROM push_messages WHERE delivered = 1 AND created_at < ?")
         .bind(old_push)
+        .execute(pool)
+        .await?;
+
+    // 4b. Undelivered push messages that no client ever came back to ack. Delivery is
+    // ack-based now, so a row for a device that was uninstalled would otherwise sit in the
+    // table forever. 30 days is far beyond any realistic offline window.
+    let orphaned_push = now - 2592000;
+    sqlx::query("DELETE FROM push_messages WHERE delivered = 0 AND created_at < ?")
+        .bind(orphaned_push)
         .execute(pool)
         .await?;
 

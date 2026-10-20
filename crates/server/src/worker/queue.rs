@@ -10,11 +10,30 @@ use crate::config::Config;
 use crate::routes::push::PushState;
 use super::channels;
 
+/// How long a message may sit in 'sending' before it is assumed orphaned (the worker
+/// crashed or was killed mid-send) and reclaimed. Well above any legitimate send duration
+/// now that every transport has a bounded timeout.
+const SENDING_RECLAIM_AFTER_SECS: i64 = 300;
+
 /// Start the message queue worker loop
 pub async fn start(pool: SqlitePool, config: Arc<Config>, push_state: PushState) {
     tracing::info!("[worker] Starting queue worker (batch_size={WORKER_BATCH_SIZE}, poll_interval={WORKER_POLL_INTERVAL_MS}ms)");
 
+    // Reclaim anything left in 'sending' by a previous run that died mid-send. Without this
+    // those rows are stuck forever: the claim query only looks at 'queued'/'failed', so a
+    // crash leaves the message permanently unsendable and invisible to retry.
+    reclaim_stuck_sending(&pool, 0).await;
+
+    let mut last_reclaim = std::time::Instant::now();
+
     loop {
+        // Periodically reclaim rows orphaned by an in-process stall (e.g. a send that was
+        // interrupted without the process dying). Cheap: one indexed UPDATE, run once a minute.
+        if last_reclaim.elapsed() >= Duration::from_secs(60) {
+            reclaim_stuck_sending(&pool, SENDING_RECLAIM_AFTER_SECS).await;
+            last_reclaim = std::time::Instant::now();
+        }
+
         match process_batch(&pool, &config, &push_state).await {
             Ok(count) => {
                 if count > 0 {
@@ -34,6 +53,34 @@ pub async fn start(pool: SqlitePool, config: Arc<Config>, push_state: PushState)
     }
 }
 
+/// Reset messages stuck in 'sending' back to 'queued' so they can be claimed again.
+/// `older_than_secs == 0` reclaims every 'sending' row (used at startup, when no other
+/// worker is running); otherwise only rows claimed more than that many seconds ago.
+async fn reclaim_stuck_sending(pool: &SqlitePool, older_than_secs: i64) {
+    let now = chrono::Utc::now().timestamp();
+    let cutoff = now - older_than_secs;
+    let result = if older_than_secs == 0 {
+        sqlx::query("UPDATE messages SET status = 'queued', claimed_at = NULL WHERE status = 'sending'")
+            .execute(pool)
+            .await
+    } else {
+        sqlx::query(
+            "UPDATE messages SET status = 'queued', claimed_at = NULL \
+             WHERE status = 'sending' AND (claimed_at IS NULL OR claimed_at <= ?)"
+        )
+        .bind(cutoff)
+        .execute(pool)
+        .await
+    };
+    match result {
+        Ok(r) if r.rows_affected() > 0 => {
+            tracing::warn!("[worker] Reclaimed {} message(s) stuck in 'sending'", r.rows_affected());
+        }
+        Ok(_) => {}
+        Err(e) => tracing::error!("[worker] Failed to reclaim stuck 'sending' messages: {e}"),
+    }
+}
+
 /// Process a batch of queued messages. Returns count of processed messages.
 async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushState) -> anyhow::Result<usize> {
     let now = chrono::Utc::now().timestamp();
@@ -41,8 +88,10 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
     // Atomically claim a batch of messages using UPDATE...RETURNING
     // (id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url,
     //  attachment, format, user_id, topic_id, level, priority, created_at)
+    // claimed_at records when the claim happened so an orphaned 'sending' row can be found
+    // and reclaimed later (see reclaim_stuck_sending).
     let messages: Vec<(String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<i64>, Option<String>, String, i64, i64)> = sqlx::query_as(
-        r#"UPDATE messages SET status = 'sending'
+        r#"UPDATE messages SET status = 'sending', claimed_at = ?
            WHERE id IN (
              SELECT id FROM messages
              WHERE ((status = 'queued' AND (scheduled_at IS NULL OR scheduled_at <= ?))
@@ -52,6 +101,7 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
            )
            RETURNING id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url, attachment, format, user_id, topic_id, level, priority, created_at"#
     )
+    .bind(now)
     .bind(now)
     .bind(now)
     .bind(WORKER_BATCH_SIZE)
@@ -99,7 +149,7 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
         match result {
             Ok(send_result) => {
                 if send_result.success {
-                    sqlx::query("UPDATE messages SET status = 'sent', sent_at = ? WHERE id = ?")
+                    sqlx::query("UPDATE messages SET status = 'sent', sent_at = ?, claimed_at = NULL WHERE id = ?")
                         .bind(now)
                         .bind(&id)
                         .execute(pool)
@@ -149,7 +199,7 @@ async fn handle_failure(pool: &SqlitePool, id: &str, error: Option<&str>, now: i
     if let Some((retry_count, max_retries)) = row {
         if retry_count + 1 >= max_retries {
             // Dead letter
-            if let Err(e) = sqlx::query("UPDATE messages SET status = 'dead', error_message = ?, retry_count = retry_count + 1 WHERE id = ?")
+            if let Err(e) = sqlx::query("UPDATE messages SET status = 'dead', claimed_at = NULL, error_message = ?, retry_count = retry_count + 1 WHERE id = ?")
                 .bind(error.unwrap_or("max retries exceeded"))
                 .bind(id)
                 .execute(pool)
@@ -164,7 +214,7 @@ async fn handle_failure(pool: &SqlitePool, id: &str, error: Option<&str>, now: i
             let next_retry = now + RETRY_DELAYS[delay_idx] as i64;
 
             if let Err(e) = sqlx::query(
-                "UPDATE messages SET status = 'failed', error_message = ?, retry_count = retry_count + 1, next_retry_at = ? WHERE id = ?"
+                "UPDATE messages SET status = 'failed', claimed_at = NULL, error_message = ?, retry_count = retry_count + 1, next_retry_at = ? WHERE id = ?"
             )
             .bind(error.unwrap_or("unknown error"))
             .bind(next_retry)

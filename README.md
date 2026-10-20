@@ -12,7 +12,7 @@ Self-hosted notification push service. A unified API for email, SMS, and push no
 - 🔄 **Retry** — Exponential backoff with dead letter queue
 - 📊 **Admin Panel** — React-based web UI for management
 - ⌨️ **CLI** — Rust CLI for quick sending and listening
-- 🔐 **Secure** — AES-256 encrypted credential storage, JWT auth, bcrypt passwords, dual auth (JWT + API Key)
+- 🔐 **Secure** — JWT auth, bcrypt password hashing, dual auth (JWT + API Key); channel credentials live in the SQLite file, so protect it with filesystem permissions or full-disk encryption
 - 🐳 **Docker** — One-command deployment
 - 📎 **Attachments** — File upload/download with image preview
 - 🌐 **i18n** — English, Chinese, Japanese, Korean

@@ -128,18 +128,20 @@ async fn batch_delete(
 
     if req.all.unwrap_or(false) {
         // all=true: single DELETE query with ownership filter, then remove files
-        let files: Vec<(String, String)> = if is_admin {
-            sqlx::query_as("SELECT id, filename FROM attachments")
+        let files: Vec<(String, String, Option<i64>)> = if is_admin {
+            sqlx::query_as("SELECT id, filename, user_id FROM attachments")
                 .fetch_all(&state.pool).await?
         } else {
-            sqlx::query_as("SELECT id, filename FROM attachments WHERE user_id = ?")
+            sqlx::query_as("SELECT id, filename, user_id FROM attachments WHERE user_id = ?")
                 .bind(auth_user_id)
                 .fetch_all(&state.pool).await?
         };
 
-        // Remove files from disk (ignore missing files)
-        for (_id, filename) in &files {
-            let file_path = state.config.upload_dir.join(auth_user_id.to_string()).join(filename);
+        // Remove files from disk (ignore missing files). Each file lives under its owner's
+        // directory, not the caller's — an admin clearing all attachments would otherwise
+        // look in their own subdirectory for every file and delete nothing.
+        for (_id, filename, owner_id) in &files {
+            let file_path = state.config.upload_dir.join(owner_id.unwrap_or(0).to_string()).join(filename);
             if let Err(e) = tokio::fs::remove_file(&file_path).await {
                 tracing::warn!("failed to remove file {}: {e}", file_path.display());
             }
@@ -159,20 +161,33 @@ async fn batch_delete(
         Ok(Json(ApiResponse::ok(serde_json::json!({ "deleted": deleted, "skipped": 0 }))))
     } else {
         let ids = req.ids.unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Json(ApiResponse::ok(serde_json::json!({ "deleted": 0, "skipped": 0 }))));
+        }
 
-        // Batch SELECT: fetch all matching attachments in one query
+        // Batch SELECT: fetch all matching attachments in one query. Non-admins only ever
+        // match their own rows — without this filter any logged-in user could delete
+        // (and unlink the file of) attachments they do not own, just by knowing the id.
         let placeholders: String = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT id, filename, user_id FROM attachments WHERE id IN ({placeholders})"
-        );
+        let sql = if is_admin {
+            format!("SELECT id, filename, user_id FROM attachments WHERE id IN ({placeholders})")
+        } else {
+            format!("SELECT id, filename, user_id FROM attachments WHERE id IN ({placeholders}) AND user_id = ?")
+        };
         let mut query = sqlx::query_as::<_, (String, String, Option<i64>)>(&sql);
         for id in &ids {
             query = query.bind(id);
+        }
+        if !is_admin {
+            query = query.bind(auth_user_id);
         }
         let rows: Vec<(String, String, Option<i64>)> = query.fetch_all(&state.pool).await?;
 
         let matched_ids: Vec<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
         let skipped = ids.len() - matched_ids.len();
+        if matched_ids.is_empty() {
+            return Ok(Json(ApiResponse::ok(serde_json::json!({ "deleted": 0, "skipped": skipped }))));
+        }
 
         // Remove files from disk (ignore missing files)
         for (_id, filename, owner_id) in &rows {
@@ -182,12 +197,20 @@ async fn batch_delete(
             }
         }
 
-        // Batch DELETE
+        // Batch DELETE — same ownership filter as the SELECT, so a row that appeared between
+        // the two queries still cannot be deleted by a non-owner.
         let del_placeholders: String = matched_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let del_sql = format!("DELETE FROM attachments WHERE id IN ({del_placeholders})");
+        let del_sql = if is_admin {
+            format!("DELETE FROM attachments WHERE id IN ({del_placeholders})")
+        } else {
+            format!("DELETE FROM attachments WHERE id IN ({del_placeholders}) AND user_id = ?")
+        };
         let mut del_query = sqlx::query(&del_sql);
         for id in &matched_ids {
             del_query = del_query.bind(id);
+        }
+        if !is_admin {
+            del_query = del_query.bind(auth_user_id);
         }
         let result = del_query.execute(&state.pool).await?;
         let deleted = result.rows_affected() as i64;

@@ -47,6 +47,38 @@ fn mask_config(mut config: serde_json::Value) -> serde_json::Value {
     config
 }
 
+/// Whether a config value is a masked placeholder produced by `mask_config` (either "****"
+/// or a "prefix****" string). Clients that round-trip an edit form send these back verbatim;
+/// treating them as "keep the stored value" is what stops an unrelated edit from wiping the
+/// stored secret.
+fn is_masked_placeholder(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|s| s.contains("****"))
+}
+
+/// Merge an incoming partial config over the stored one, key by key. Keys absent from the
+/// incoming config keep their stored values, and masked placeholders do not overwrite
+/// secrets. The previous behavior replaced the whole blob, so an edit that omitted the
+/// password (because the form never showed it) silently deleted the stored credential and
+/// disabled the channel.
+fn merge_config(stored: &serde_json::Value, incoming: &serde_json::Value) -> serde_json::Value {
+    let mut merged = stored.clone();
+    match (merged.as_object_mut(), incoming.as_object()) {
+        (Some(stored_obj), Some(incoming_obj)) => {
+            for (key, value) in incoming_obj {
+                if is_masked_placeholder(value) {
+                    continue;
+                }
+                stored_obj.insert(key.clone(), value.clone());
+            }
+        }
+        _ => {
+            // Non-object configs are replaced wholesale (there is nothing to merge into).
+            merged = incoming.clone();
+        }
+    }
+    merged
+}
+
 async fn list_channels(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -86,7 +118,13 @@ async fn get_channel(
         .await?;
 
     match row {
-        Some(r) => Ok(Json(ApiResponse::ok(Channel::from(r)))),
+        Some(r) => {
+            // Same masking as the list endpoint: returning the raw config here handed every
+            // stored SMTP password to any admin session that opened the edit form.
+            let mut ch = Channel::from(r);
+            ch.config = mask_config(ch.config);
+            Ok(Json(ApiResponse::ok(ch)))
+        }
         None => Err(AppError::NotFound("channel not found".into())),
     }
 }
@@ -143,11 +181,11 @@ async fn update_channel(
     require_admin(&auth)?;
 
     // Check existence
-    let existing: Option<ChannelRow> = sqlx::query_as("SELECT * FROM channels WHERE id = ?")
+    let existing: ChannelRow = sqlx::query_as("SELECT * FROM channels WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.pool)
-        .await?;
-    existing.ok_or_else(|| AppError::NotFound("channel not found".into()))?;
+        .await?
+        .ok_or_else(|| AppError::NotFound("channel not found".into()))?;
 
     let now = chrono::Utc::now().timestamp();
 
@@ -162,7 +200,13 @@ async fn update_channel(
             .bind(name).bind(now).bind(&id).execute(&state.pool).await?;
     }
     if let Some(ref config) = req.config {
-        let config_json = serde_json::to_string(config)?;
+        // Merge instead of replace: keys the client omitted (or sent back as masked
+        // placeholders) keep their stored values, so renaming a channel or changing its
+        // port can no longer silently delete the stored password and disable the channel.
+        let stored: serde_json::Value = serde_json::from_str(&existing.config)
+            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+        let merged = merge_config(&stored, config);
+        let config_json = serde_json::to_string(&merged)?;
         sqlx::query("UPDATE channels SET config = ?, updated_at = ? WHERE id = ?")
             .bind(&config_json).bind(now).bind(&id).execute(&state.pool).await?;
     }
@@ -270,28 +314,37 @@ async fn test_email_channel(config_str: &str) -> Result<Json<ApiResponse<serde_j
         SmtpTransport::relay(host)
             .map_err(|e| AppError::BadRequest(format!("SMTP relay error: {e}")))?
             .port(port)
+            .timeout(Some(std::time::Duration::from_secs(15)))
             .credentials(creds)
             .build()
     } else {
         SmtpTransport::builder_dangerous(host)
             .port(port)
+            .timeout(Some(std::time::Duration::from_secs(15)))
             .credentials(creds)
             .build()
     };
 
-    // Test connection by trying to send a NOOP command
-    match transport.test_connection() {
-        Ok(true) => Ok(Json(ApiResponse::ok(serde_json::json!({
+    // Test connection by trying to send a NOOP command. The transport is synchronous and
+    // blocking; run it on the blocking pool (with a bounded timeout above) so a hung SMTP
+    // server cannot stall an async worker thread.
+    let test_result = tokio::task::spawn_blocking(move || transport.test_connection()).await;
+    match test_result {
+        Ok(Ok(true)) => Ok(Json(ApiResponse::ok(serde_json::json!({
             "success": true,
             "message": format!("SMTP connection to {}:{} successful", host, port)
         })))),
-        Ok(false) => Ok(Json(ApiResponse::ok(serde_json::json!({
+        Ok(Ok(false)) => Ok(Json(ApiResponse::ok(serde_json::json!({
             "success": false,
             "message": format!("SMTP connection to {}:{} failed", host, port)
         })))),
-        Err(e) => Ok(Json(ApiResponse::ok(serde_json::json!({
+        Ok(Err(e)) => Ok(Json(ApiResponse::ok(serde_json::json!({
             "success": false,
             "message": format!("SMTP connection error: {}", e)
+        })))),
+        Err(e) => Ok(Json(ApiResponse::ok(serde_json::json!({
+            "success": false,
+            "message": format!("SMTP connection task failed: {}", e)
         })))),
     }
 }

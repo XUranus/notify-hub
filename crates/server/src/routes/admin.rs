@@ -1,4 +1,6 @@
-use axum::extract::State;
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, State};
 use axum::routing::post;
 use axum::Router;
 use axum::Json;
@@ -25,13 +27,31 @@ pub fn router() -> Router<AppState> {
         .route("/api/auth/change-password", post(change_password))
 }
 
+/// Client IP for rate-limiting. If a reverse proxy sets X-Forwarded-For we honour its first
+/// entry (the real client); otherwise we use the socket peer. The limiter keys on this
+/// address together with the submitted identifier, so an attacker cannot lock a victim out
+/// of their account from a different address.
+fn client_ip(addr: &SocketAddr, headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| addr.ip().to_string())
+}
+
 /// Admin login with email + password
 async fn admin_login(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<ApiResponse<LoginResponse>>, AppError> {
+    let ip = client_ip(&addr, &headers);
+
     // Check rate limit
-    if let Err((msg, _)) = login_rate_limit::check_login_allowed(&req.email) {
+    if let Err((msg, _)) = login_rate_limit::check_login_allowed(&req.email, &ip) {
         return Err(AppError::Forbidden(msg));
     }
 
@@ -47,17 +67,17 @@ async fn admin_login(
     let (id, email, username, hash, created_at) = match row {
         Some(r) => r,
         None => {
-            login_rate_limit::record_failure(&req.email);
+            login_rate_limit::record_failure(&req.email, &ip);
             return Err(AppError::Unauthorized("invalid credentials".into()));
         }
     };
 
     if !password::verify_password(&req.password, &hash)? {
-        login_rate_limit::record_failure(&req.email);
+        login_rate_limit::record_failure(&req.email, &ip);
         return Err(AppError::Unauthorized("invalid credentials".into()));
     }
 
-    login_rate_limit::clear_failures(&req.email);
+    login_rate_limit::clear_failures(&req.email, &ip);
 
     let token = jwt::create_token(id, &email, &username, "admin", &state.config.jwt_secret)?;
 
@@ -110,10 +130,14 @@ async fn register(
 /// Client login (mobile/desktop) with email or username + password
 async fn client_login(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<notifyhub_common::schemas::ClientLoginRequest>,
 ) -> Result<Json<ApiResponse<LoginResponse>>, AppError> {
+    let ip = client_ip(&addr, &headers);
+
     // Check rate limit
-    if let Err((msg, _)) = login_rate_limit::check_login_allowed(&req.email_or_username) {
+    if let Err((msg, _)) = login_rate_limit::check_login_allowed(&req.email_or_username, &ip) {
         return Err(AppError::Forbidden(msg));
     }
 
@@ -128,17 +152,17 @@ async fn client_login(
     let (id, email, username, hash, role, created_at) = match row {
         Some(r) => r,
         None => {
-            login_rate_limit::record_failure(&req.email_or_username);
+            login_rate_limit::record_failure(&req.email_or_username, &ip);
             return Err(AppError::Unauthorized("invalid credentials".into()));
         }
     };
 
     if !password::verify_password(&req.password, &hash)? {
-        login_rate_limit::record_failure(&req.email_or_username);
+        login_rate_limit::record_failure(&req.email_or_username, &ip);
         return Err(AppError::Unauthorized("invalid credentials".into()));
     }
 
-    login_rate_limit::clear_failures(&req.email_or_username);
+    login_rate_limit::clear_failures(&req.email_or_username, &ip);
 
     let token = jwt::create_client_token(id, &email, &username, &role, &state.config.jwt_secret)?;
 

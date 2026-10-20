@@ -18,32 +18,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/send/batch", post(send_batch))
 }
 
-/// Resolve IP geolocation via ip-api.com (free, no key required)
-async fn resolve_ip_location(ip: &str) -> Option<String> {
-    // Skip private/loopback IPs
-    if ip.starts_with("127.") || ip.starts_with("10.") || ip.starts_with("192.168.")
-        || ip.starts_with("172.") || ip == "::1" || ip.starts_with("fc00:")
-        || ip.starts_with("fe80:")
-    {
-        return None;
-    }
-    let url = format!("http://ip-api.com/json/{}?fields=status,country,regionName,city", ip);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
-    let json: serde_json::Value = resp.json().await.ok()?;
-    if json.get("status")?.as_str()? != "success" {
-        return None;
-    }
-    let country = json.get("country")?.as_str()?;
-    let region = json.get("regionName")?.as_str()?;
-    let city = json.get("city")?.as_str()?;
-    let parts: Vec<&str> = [city, region, country].iter().copied().filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() { None } else { Some(parts.join(", ")) }
-}
-
 async fn send_message(
     State(state): State<AppState>,
     auth: DualAuth,
@@ -58,12 +32,14 @@ async fn send_message(
         return Err(AppError::BadRequest("body, template, or attachment is required".into()));
     }
 
-    // Check idempotency
+    // Check idempotency. Scoped to the calling user: the key is client-chosen, so without
+    // the filter one user could probe another's keys and learn their message ids/status.
     if let Some(ref key) = req.idempotency_key {
         let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, status FROM messages WHERE idempotency_key = ?",
+            "SELECT id, status FROM messages WHERE idempotency_key = ? AND user_id = ?",
         )
         .bind(key)
+        .bind(user_id)
         .fetch_optional(&state.pool)
         .await?;
 
@@ -139,11 +115,13 @@ async fn send_message(
         None
     };
 
-    // Capture sender IP and resolve geolocation
+    // The sender IP is kept on the message record, but it is no longer resolved to a
+    // location by asking ip-api.com: that shipped every caller's IP to a third party on
+    // every send, for a field nothing in the notification path uses.
     let sender_ip = addr.ip().to_string();
-    let ip_location = resolve_ip_location(&sender_ip).await;
+    let ip_location: Option<String> = None;
 
-    sqlx::query(
+    let insert_result = sqlx::query(
         r#"INSERT INTO messages
            (id, user_id, channel_type, channel_id, to_address, subject, body,
             template_id, status, idempotency_key, ip_address, ip_location, topic_id,
@@ -173,7 +151,30 @@ async fn send_message(
     // to be regardless of the sender's intent.
     .bind(validate_level(req.level.as_deref())?)
     .execute(&state.pool)
-    .await?;
+    .await;
+
+    match insert_result {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(ref db_err)) if db_err.is_unique_violation() => {
+            // Two concurrent requests raced past the SELECT above and collided on the
+            // idempotency key. The constraint decided who inserted; return the winner's row
+            // so both callers observe the same message id.
+            if let Some(ref key) = req.idempotency_key {
+                let existing: Option<(String, String)> = sqlx::query_as(
+                    "SELECT id, status FROM messages WHERE idempotency_key = ? AND user_id = ?",
+                )
+                .bind(key)
+                .bind(user_id)
+                .fetch_optional(&state.pool)
+                .await?;
+                if let Some((existing_id, status)) = existing {
+                    return Ok(Json(ApiResponse::ok(SendResponse { message_id: existing_id, status })));
+                }
+            }
+            return Err(AppError::Conflict("idempotency key conflict".into()));
+        }
+        Err(e) => return Err(e.into()),
+    }
 
     Ok(Json(ApiResponse::ok(SendResponse {
         message_id: id,

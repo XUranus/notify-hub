@@ -108,13 +108,22 @@ async fn main() -> anyhow::Result<()> {
         }))
         .layer({
             let cors_layer = if let Some(ref origin) = state.config.cors_origin {
-                CorsLayer::new()
-                    .allow_origin(AllowOrigin::exact(origin.parse().unwrap_or_else(|_| {
-                        tracing::warn!("Invalid CORS_ORIGIN value '{}', falling back to permissive", origin);
-                        "*".parse().unwrap()
-                    })))
-                    .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS])
-                    .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT])
+                match origin.parse::<axum::http::HeaderValue>() {
+                    Ok(value) => CorsLayer::new()
+                        .allow_origin(AllowOrigin::exact(value))
+                        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS])
+                        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]),
+                    Err(_) => {
+                        // A typo in CORS_ORIGIN used to silently fall back to "*". Refusing
+                        // cross-origin requests instead fails closed: the deployment notices
+                        // immediately rather than running wide open in production.
+                        tracing::error!(
+                            "Invalid CORS_ORIGIN value '{origin}' — cross-origin requests are denied. \
+                             Fix CORS_ORIGIN (a single scheme://host[:port] origin)."
+                        );
+                        CorsLayer::new()
+                    }
+                }
             } else {
                 tracing::warn!("CORS_ORIGIN not set, using permissive CORS — do not use in production");
                 CorsLayer::permissive()
@@ -314,13 +323,6 @@ async fn serve_upload(
     token: Option<String>,
     config: std::sync::Arc<Config>,
 ) -> Result<axum::response::Response, axum::http::StatusCode> {
-    // Validate token if provided; reject if invalid/expired.
-    // Missing token is allowed for backward compatibility (e.g. image URLs in message bodies).
-    if let Some(token) = token {
-        auth::jwt::validate_token(&token, &config.jwt_secret)
-            .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
-    }
-
     let file_path = upload_dir.join(&path);
 
     // Prevent directory traversal
@@ -332,16 +334,40 @@ async fn serve_upload(
         return Err(axum::http::StatusCode::NOT_FOUND);
     }
 
-    let data = tokio::fs::read(&file_path).await.map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-
     let mime = mime_guess::from_path(&file_path)
         .first_or_octet_stream()
         .to_string();
 
+    // Validate token if provided; reject if invalid/expired.
+    // A missing token is only accepted for images, which message bodies embed as bare URLs
+    // that clients fetch without an Authorization header. Anything else (archives, dumps,
+    // executables) must present a token, so a leaked URL is not a bearer of the file.
+    let token_present = token.is_some();
+    let authed = match token {
+        Some(token) => {
+            auth::jwt::validate_token(&token, &config.jwt_secret)
+                .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
+            true
+        }
+        None => mime.starts_with("image/"),
+    };
+    if !authed {
+        return Err(axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    let data = tokio::fs::read(&file_path).await.map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Anything fetched with a credential stays out of shared caches.
+    let cache_control = if token_present {
+        "private, max-age=86400"
+    } else {
+        "public, max-age=86400"
+    };
+
     let response = axum::response::Response::builder()
         .status(axum::http::StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, mime)
-        .header(axum::http::header::CACHE_CONTROL, "public, max-age=86400")
+        .header(axum::http::header::CACHE_CONTROL, cache_control)
         .body(axum::body::Body::from(data))
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
 

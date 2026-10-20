@@ -5,6 +5,7 @@ use std::time::Instant;
 struct LoginAttempt {
     failures: u32,
     locked_until: Option<Instant>,
+    last_failure: Instant,
 }
 
 static ATTEMPTS: Mutex<Option<HashMap<String, LoginAttempt>>> = Mutex::new(None);
@@ -25,14 +26,38 @@ const LOCKOUT_TIERS: &[(u32, u64)] = &[
     (12, 86400),  // after 12 failures: 24 hour lockout
 ];
 
-/// Check if login is allowed for the given email.
+/// An entry stops counting towards a lockout once it is neither locked nor recent.
+const RETENTION_SECS: u64 = 86400;
+/// Prune once the table grows past this, so a distributed guessing attack cannot grow it
+/// without bound.
+const PRUNE_THRESHOLD: usize = 256;
+
+/// The limiter is keyed by (identifier, client ip) rather than identifier alone. Keying by
+/// the account identifier alone let anyone who knew a username lock that user out of their
+/// own account indefinitely, at no cost to themselves.
+fn key(identifier: &str, ip: &str) -> String {
+    format!("{}|{}", identifier.to_lowercase(), ip)
+}
+
+/// Drop entries that are neither locked nor recent. Called when the table has grown large
+/// enough that unbounded growth would matter.
+fn prune(attempts: &mut HashMap<String, LoginAttempt>) {
+    let now = Instant::now();
+    attempts.retain(|_, entry| {
+        let locked = entry.locked_until.is_some_and(|until| now < until);
+        let recent = now.duration_since(entry.last_failure).as_secs() < RETENTION_SECS;
+        locked || recent
+    });
+}
+
+/// Check if login is allowed for the given identifier from the given client ip.
 /// Returns Ok(()) if allowed, Err((message, remaining_seconds)) if locked out.
-pub fn check_login_allowed(email: &str) -> Result<(), (String, i64)> {
+pub fn check_login_allowed(identifier: &str, ip: &str) -> Result<(), (String, i64)> {
     let mut guard = get_attempts();
     let attempts = guard.as_mut().unwrap();
-    let key = email.to_lowercase();
+    let k = key(identifier, ip);
 
-    if let Some(entry) = attempts.get(&key) {
+    if let Some(entry) = attempts.get(&k) {
         if let Some(locked_until) = entry.locked_until {
             if Instant::now() < locked_until {
                 let remaining = locked_until.duration_since(Instant::now()).as_secs() as i64;
@@ -48,17 +73,22 @@ pub fn check_login_allowed(email: &str) -> Result<(), (String, i64)> {
 }
 
 /// Record a failed login attempt. Applies lockout if threshold is reached.
-pub fn record_failure(email: &str) {
+pub fn record_failure(identifier: &str, ip: &str) {
     let mut guard = get_attempts();
     let attempts = guard.as_mut().unwrap();
-    let key = email.to_lowercase();
+    if attempts.len() > PRUNE_THRESHOLD {
+        prune(attempts);
+    }
+    let k = key(identifier, ip);
 
-    let entry = attempts.entry(key).or_insert(LoginAttempt {
+    let entry = attempts.entry(k).or_insert(LoginAttempt {
         failures: 0,
         locked_until: None,
+        last_failure: Instant::now(),
     });
 
     entry.failures += 1;
+    entry.last_failure = Instant::now();
 
     // Check if we should apply a lockout
     for &(threshold, duration_secs) in LOCKOUT_TIERS.iter().rev() {
@@ -70,9 +100,9 @@ pub fn record_failure(email: &str) {
 }
 
 /// Clear failed login attempts on successful login.
-pub fn clear_failures(email: &str) {
+pub fn clear_failures(identifier: &str, ip: &str) {
     let mut guard = get_attempts();
     let attempts = guard.as_mut().unwrap();
-    let key = email.to_lowercase();
-    attempts.remove(&key);
+    let k = key(identifier, ip);
+    attempts.remove(&k);
 }

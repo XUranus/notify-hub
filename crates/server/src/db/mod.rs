@@ -77,5 +77,38 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             .await?;
     }
 
+    // Add claimed_at column to messages if it doesn't exist. The queue worker stamps it when
+    // a message moves to 'sending'; the worker reclaims rows stuck in 'sending' (crashed
+    // mid-send) by resetting those whose claim is older than a threshold.
+    let has_claimed_at_column: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'claimed_at'"
+    )
+    .fetch_one(pool)
+    .await? > 0;
+
+    if !has_claimed_at_column {
+        tracing::info!("[db] Adding claimed_at column to messages table...");
+        sqlx::raw_sql("ALTER TABLE messages ADD COLUMN claimed_at INTEGER")
+            .execute(pool)
+            .await?;
+    }
+
+    // Add level column to messages if it doesn't exist. The send route and the queue worker
+    // have referenced `messages.level` since the severity feature landed, but no migration
+    // ever added it: only databases that inherited the column from elsewhere could insert or
+    // claim messages at all. Fresh installs failed every send with "no such column: level".
+    let has_level_column: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'level'"
+    )
+    .fetch_one(pool)
+    .await? > 0;
+
+    if !has_level_column {
+        tracing::info!("[db] Adding level column to messages table...");
+        sqlx::raw_sql("ALTER TABLE messages ADD COLUMN level TEXT NOT NULL DEFAULT 'info'")
+            .execute(pool)
+            .await?;
+    }
+
     Ok(())
 }

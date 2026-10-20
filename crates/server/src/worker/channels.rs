@@ -3,6 +3,29 @@ use notifyhub_common::types::SendResult;
 
 use crate::config::Config;
 
+/// Overall timeout for a single provider request (FCM, Twilio, …).
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Timeout for establishing the TCP/TLS connection to a provider.
+const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Upper bound on one SMTP send. SMTP has no protocol-level deadline, so without this a
+/// single unresponsive server holds the queue worker (and every later message) forever.
+const SMTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Shared HTTP client for all provider calls. Every request here used to build a fresh
+/// `Client::new()`, which has no timeout — one hung HTTPS connection stalled the queue loop
+/// indefinitely. One client also reuses the connection pool instead of re-doing TLS per send.
+fn http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .expect("failed to build HTTP client")
+    })
+    .clone()
+}
+
 /// Send a message through the appropriate channel adapter
 pub async fn send(
     channel_type: ChannelType,
@@ -54,14 +77,19 @@ async fn send_email(config: Option<&str>, to: &str, subject: &str, body: &str) -
     let creds = Credentials::new(username.to_string(), password.to_string());
 
     let transport = if secure {
-        SmtpTransport::relay(host)?.port(port).credentials(creds).build()
+        SmtpTransport::relay(host)?.port(port).timeout(Some(SMTP_TIMEOUT)).credentials(creds).build()
     } else {
-        SmtpTransport::builder_dangerous(host).port(port).credentials(creds).build()
+        SmtpTransport::builder_dangerous(host).port(port).timeout(Some(SMTP_TIMEOUT)).credentials(creds).build()
     };
 
-    match transport.send(&email) {
-        Ok(_) => Ok(SendResult { success: true, external_id: None, error: None }),
-        Err(e) => Ok(SendResult { success: false, external_id: None, error: Some(e.to_string()) }),
+    // lettre's SMTP transport is synchronous and blocking; run it on the blocking pool so a
+    // slow SMTP server cannot stall the async queue loop that drives every other channel.
+    let send_result = tokio::task::spawn_blocking(move || transport.send(&email)).await;
+
+    match send_result {
+        Ok(Ok(_)) => Ok(SendResult { success: true, external_id: None, error: None }),
+        Ok(Err(e)) => Ok(SendResult { success: false, external_id: None, error: Some(e.to_string()) }),
+        Err(e) => Ok(SendResult { success: false, external_id: None, error: Some(format!("SMTP task failed: {e}")) }),
     }
 }
 
@@ -90,7 +118,7 @@ async fn send_twilio(cfg: &serde_json::Value, to: &str, body: &str) -> anyhow::R
 
     let url = format!("https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json");
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post(&url)
         .basic_auth(account_sid, Some(auth_token))
@@ -164,7 +192,7 @@ async fn send_aliyun_sms(cfg: &serde_json::Value, to: &str, template_code: &str,
 
     let url = format!("https://{endpoint}/?{canonical_query}&Signature={}", urlencoding::encode(&signature));
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client.get(&url).send().await?;
     let data: serde_json::Value = resp.json().await?;
 
@@ -260,7 +288,7 @@ async fn send_tencent_sms(cfg: &serde_json::Value, to: &str, template_id: &str, 
 
     let authorization = format!("TC3-HMAC-SHA256 Credential={secret_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}");
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post(format!("https://{endpoint}"))
         .header("Content-Type", content_type)
@@ -332,7 +360,7 @@ async fn get_fcm_access_token(service_account_json: &str) -> anyhow::Result<Stri
     let jwt = encode(&Header::new(Algorithm::RS256), &claims, &encoding_key)?;
 
     // Exchange JWT for access token
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post(token_uri)
         .form(&[
@@ -373,7 +401,7 @@ pub async fn send_fcm(
     });
 
     let url = format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send");
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {access_token}"))

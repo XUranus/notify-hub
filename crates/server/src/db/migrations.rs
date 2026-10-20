@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS messages (
     url TEXT,
     attachment TEXT,
     format TEXT NOT NULL DEFAULT 'text',
+    level TEXT NOT NULL DEFAULT 'info',
+    claimed_at INTEGER,
     FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE SET NULL,
     FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE SET NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL

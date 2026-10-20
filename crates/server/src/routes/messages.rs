@@ -235,16 +235,14 @@ async fn delete_all_messages(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
     require_admin(&auth)?;
 
-    let user_id: i64 = auth.claims.sub.parse()
-        .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
-
-    let messages_result = sqlx::query("DELETE FROM messages WHERE user_id = ?")
-        .bind(user_id)
+    // Admin-only endpoint that backs the "clear all" button, and the admin message list it
+    // sits on shows every user's messages. Deleting only the *admin's own* rows meant the
+    // button appeared to work while everyone else's messages stayed put.
+    let messages_result = sqlx::query("DELETE FROM messages")
         .execute(&state.pool)
         .await?;
 
-    let push_result = sqlx::query("DELETE FROM push_messages WHERE user_id = ?")
-        .bind(user_id)
+    let push_result = sqlx::query("DELETE FROM push_messages")
         .execute(&state.pool)
         .await?;
 

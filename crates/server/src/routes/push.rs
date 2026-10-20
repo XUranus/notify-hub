@@ -4,7 +4,7 @@ use axum::routing::{delete, get, post, patch};
 use axum::{Json, Router};
 use futures_util::stream::StreamExt;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
@@ -135,6 +135,8 @@ struct PushMessageRow {
     topic_description: Option<String>,
     topic_icon: Option<String>,
     created_at: i64,
+    /// SQLite insertion order; used only to page the reconnect backlog, never serialized.
+    rowid: i64,
 }
 
 impl PushMessageRow {
@@ -187,8 +189,46 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for PushMessageRow {
             topic_description: row.try_get("topic_description").ok(),
             topic_icon: row.try_get("topic_icon").ok(),
             created_at: row.try_get("created_at").unwrap_or(0),
+            rowid: row.try_get("rowid").unwrap_or(0),
         })
     }
+}
+
+/// One page of the undelivered backlog, ordered by SQLite insertion order (`rowid`).
+///
+/// Paginating by `rowid` (not by marking rows `delivered`) is what lets the reconnect
+/// drain terminate without the side effect of claiming delivery. `delivered` stays 0 until
+/// the client acks, so a connection that dies mid-backlog simply re-sends the same rows next
+/// time — at-least-once instead of at-most-once. Returns the page and the `rowid` to resume
+/// from (0 if the page is empty).
+async fn fetch_backlog_page(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    client_uuid: &str,
+    after_rowid: i64,
+) -> (Vec<PushMessageRow>, i64) {
+    let batch: Vec<PushMessageRow> = sqlx::query_as(
+        r#"SELECT pm.rowid AS rowid, pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
+                  pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
+                  t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
+           FROM push_messages pm
+           LEFT JOIN topics t ON t.id = pm.topic_id
+           WHERE pm.user_id = ? AND pm.delivered = 0
+             AND (pm.client_uuid = ? OR ? = '')
+             AND pm.rowid > ?
+           ORDER BY pm.rowid ASC LIMIT ?"#,
+    )
+    .bind(user_id)
+    .bind(client_uuid)
+    .bind(client_uuid)
+    .bind(after_rowid)
+    .bind(BACKLOG_BATCH_LIMIT)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let next_rowid = batch.last().map(|r| r.rowid).unwrap_or(after_rowid);
+    (batch, next_rowid)
 }
 
 // ── register_client ──
@@ -214,7 +254,21 @@ async fn register_client(
     let now = chrono::Utc::now().timestamp();
     let id = uuid::Uuid::new_v4().to_string();
 
-    // Atomic upsert: insert or update on uuid conflict
+    // A uuid identifies a device; registration must never re-home a device that already
+    // belongs to someone else (the uuid can leak via QR pairing, logs or backups). The
+    // ON CONFLICT clause only updates rows owned by this same user; anything else is a
+    // conflict we refuse rather than silently steal.
+    let existing_owner: Option<(i64,)> = sqlx::query_as("SELECT user_id FROM push_clients WHERE uuid = ?")
+        .bind(&req.uuid)
+        .fetch_optional(&state.pool)
+        .await?;
+    if let Some((owner_id,)) = existing_owner {
+        if owner_id != user_id {
+            return Err(AppError::Forbidden("push client uuid is registered to another user".into()));
+        }
+    }
+
+    // Atomic upsert: insert or update on uuid conflict (owner-guarded as defense in depth)
     sqlx::query(
         r#"INSERT INTO push_clients (id, user_id, uuid, name, os, arch, desktop, app_version, fcm_token, last_seen_at, registered_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -227,7 +281,8 @@ async fn register_client(
                app_version = COALESCE(excluded.app_version, app_version),
                fcm_token = COALESCE(excluded.fcm_token, fcm_token),
                last_seen_at = excluded.last_seen_at,
-               registered_at = excluded.registered_at"#,
+               registered_at = excluded.registered_at
+           WHERE push_clients.user_id = excluded.user_id"#,
     )
     .bind(&id)
     .bind(user_id)
@@ -394,12 +449,17 @@ async fn poll_messages(
 ) -> Result<Json<ApiResponse<Vec<serde_json::Value>>>, AppError> {
     let user_id: i64 = auth.claims.sub.parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
-    let limit = params.limit.unwrap_or(50).min(200);
+    // Clamped to a positive bound: a negative limit reached SQLite as `LIMIT -1`, which
+    // means "no limit" and let one request drain the whole table.
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
     let client_uuid = params.uuid.clone().unwrap_or_default();
 
     // Update last_seen_at for the client
     update_last_seen(&state.pool, &client_uuid, user_id, Some("poll")).await;
 
+    // Delivered stays 0 until the client acks. Marking it here meant a client that got the
+    // response but died before processing lost the message forever — the ack endpoint is
+    // what records delivery, and every client already calls it.
     let rows: Vec<PushMessageRow> = sqlx::query_as(
         r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body, pm.level,
                   pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
@@ -418,43 +478,6 @@ async fn poll_messages(
     .await?;
 
     let messages: Vec<serde_json::Value> = rows.iter().map(|r| r.to_json()).collect();
-
-    // Mark as delivered using push message id
-    let mut source_ids_to_check: Vec<String> = Vec::new();
-    for row in &rows {
-        sqlx::query("UPDATE push_messages SET delivered = 1 WHERE id = ? AND user_id = ?")
-            .bind(&row.id)
-            .bind(user_id)
-            .execute(&state.pool)
-            .await.ok();
-
-        if let Some(ref sid) = row.source_message_id {
-            if !source_ids_to_check.contains(sid) {
-                source_ids_to_check.push(sid.clone());
-            }
-        }
-    }
-
-    // Update original messages to "delivered" status when all push_messages are ack'd
-    for source_id in &source_ids_to_check {
-        let undelivered: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM push_messages WHERE source_message_id = ? AND delivered = 0"
-        )
-        .bind(source_id)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or((0,));
-
-        if undelivered.0 == 0 {
-            let now = chrono::Utc::now().timestamp();
-            sqlx::query("UPDATE messages SET status = 'delivered', sent_at = COALESCE(sent_at, ?) WHERE id = ? AND status = 'sent'")
-                .bind(now)
-                .bind(source_id)
-                .execute(&state.pool)
-                .await
-                .ok();
-        }
-    }
 
     Ok(Json(ApiResponse::ok(messages)))
 }
@@ -512,71 +535,70 @@ async fn stream_messages(
     let pool = state.pool.clone();
     let push_state = state.push_state.clone();
 
+    // Hold one of the advertised connection slots for the lifetime of the stream; without
+    // this the semaphore is decoration and a flood of SSE connections is unbounded.
+    let permit = state.connection_semaphore.clone().acquire_owned().await
+        .map_err(|_| AppError::Internal("connection limit is closed".into()))?;
+
     // Update last_seen_at for the client
     update_last_seen(&pool, &client_uuid, user_id, Some("sse")).await;
 
+    // Subscribe before reading the backlog. A message inserted between the backlog query and
+    // a later subscribe would reach nobody — the broadcast send fails silently with no
+    // receiver — and would never be re-queried on this connection, leaving a hole until the
+    // next reconnect. Subscribing first means such a message is buffered by the channel; the
+    // `seen` set below drops it again when the backlog turns out to have covered it.
+    let mut rx = push_state.subscribe(&client_uuid).await;
+
     let stream = async_stream::stream! {
+        // Hold the connection slot for the stream's whole lifetime (moved in from the
+        // acquire above); it is released when the client disconnects and the stream drops.
+        let _permit = permit;
+
         // Send connected event
         yield Ok(Event::default().event("connected").data(r#"{"connected":true}"#));
 
-        // Send any undelivered messages from DB first (limit to 100)
-        let rows: Vec<PushMessageRow> = sqlx::query_as(
-            r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
-                      pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
-                      t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
-               FROM push_messages pm
-               LEFT JOIN topics t ON t.id = pm.topic_id
-               WHERE pm.user_id = ? AND pm.delivered = 0
-                 AND (pm.client_uuid = ? OR ? = '')
-               ORDER BY pm.created_at ASC LIMIT 100"#
-        )
-        .bind(user_id).bind(&client_uuid).bind(&client_uuid)
-        .fetch_all(&pool).await.unwrap_or_default();
-
-        // Drain the whole undelivered backlog, not just the first 100.
-        //
-        // Each batch used to be followed by a `hasMore` flag that both clients ignored, so a
-        // client returning after a long absence received only the first 100 and acked them —
-        // and in SSE mode there is no poll to pick up the rest. Marking the batch delivered
-        // before the next query is what lets this loop terminate.
-        let mut batch = rows;
+        // Drain the undelivered backlog in insertion order. Rows are NOT marked delivered
+        // here: delivery is recorded by the client's ack (ack endpoint), so a connection
+        // that dies mid-backlog picks the same rows up on its next reconnect instead of
+        // losing them. Paginating by rowid is what lets this loop terminate without that
+        // marking side effect.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut after_rowid: i64 = 0;
         let mut rounds = 0u32;
-        while !batch.is_empty() && rounds < BACKLOG_DRAIN_MAX_ROUNDS {
+        loop {
+            let (batch, next_rowid) = fetch_backlog_page(&pool, user_id, &client_uuid, after_rowid).await;
+            if batch.is_empty() {
+                break;
+            }
+            after_rowid = next_rowid;
             rounds += 1;
             let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-            let messages: Vec<serde_json::Value> = batch.iter().map(|r| r.to_json()).collect();
+            let messages: Vec<serde_json::Value> = batch.iter().map(|r| {
+                seen.insert(r.id.clone());
+                r.to_json()
+            }).collect();
             let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
             yield Ok(Event::default().data(serde_json::to_string(&wrapper).unwrap_or_default()));
 
-            for row in &batch {
-                sqlx::query("UPDATE push_messages SET delivered = 1 WHERE id = ?")
-                    .bind(&row.id)
-                    .execute(&pool).await.ok();
-            }
-
-            if !has_more {
+            if !has_more || rounds >= BACKLOG_DRAIN_MAX_ROUNDS {
                 break;
             }
-            batch = sqlx::query_as(
-                r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
-                          pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
-                          t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
-                   FROM push_messages pm
-                   LEFT JOIN topics t ON t.id = pm.topic_id
-                   WHERE pm.user_id = ? AND pm.delivered = 0
-                     AND (pm.client_uuid = ? OR ? = '')
-                   ORDER BY pm.created_at ASC LIMIT ?"#
-            )
-            .bind(user_id).bind(&client_uuid).bind(&client_uuid).bind(BACKLOG_BATCH_LIMIT)
-            .fetch_all(&pool).await.unwrap_or_default();
         }
 
-        // Subscribe to real-time messages
-        let mut rx = push_state.subscribe(&client_uuid).await;
+        // Real-time messages. `seen` filters out rows that were both broadcast live and
+        // already included in the backlog above (they overlap by design now that we
+        // subscribe first). A Lagged error means a burst overflowed the 64-slot channel;
+        // those rows stay undelivered in the DB and are re-sent on the next reconnect.
         loop {
             match rx.recv().await {
                 Ok(msg) => {
+                    if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
+                        if seen.contains(id) {
+                            continue;
+                        }
+                    }
                     // Wrap single message as {"data": [msg]}
                     let wrapper = serde_json::json!({"data": [msg]});
                     yield Ok(Event::default().data(serde_json::to_string(&wrapper).unwrap_or_default()));
@@ -609,6 +631,13 @@ async fn ws_handler(
 async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, state: AppState) {
     tracing::info!("[ws] Client connected: user_id={user_id} client_uuid={client_uuid}");
 
+    // Hold one of the advertised connection slots for the lifetime of this socket; without
+    // this the semaphore is decoration and a flood of WS connections is unbounded.
+    let _permit = match state.connection_semaphore.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return,
+    };
+
     // Update last_seen_at for the client
     update_last_seen(&state.pool, &client_uuid, user_id, Some("ws")).await;
 
@@ -618,67 +647,55 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
         return;
     }
 
-    // Send undelivered messages from DB first as a batch (limit to 100)
-    let rows: Vec<PushMessageRow> = sqlx::query_as(
-        r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
-                  pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
-                  t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
-           FROM push_messages pm
-           LEFT JOIN topics t ON t.id = pm.topic_id
-           WHERE pm.user_id = ? AND pm.delivered = 0
-             AND (pm.client_uuid = ? OR ? = '')
-           ORDER BY pm.created_at ASC LIMIT 100"#
-    )
-    .bind(user_id).bind(&client_uuid).bind(&client_uuid)
-    .fetch_all(&state.pool).await.unwrap_or_default();
+    // Subscribe before reading the backlog, same as the SSE path: a message inserted between
+    // the backlog query and a later subscribe would reach nobody (the broadcast send fails
+    // silently with no receiver) and would never be re-queried on this connection.
+    let mut rx = state.push_state.subscribe(&client_uuid).await;
 
-    // Drain the whole undelivered backlog, as the SSE path does. The batch used to be followed by
-    // a `hasMore` flag that both clients ignored, so a client that had been away received only the
-    // first 100 messages and acked them.
-    let mut batch = rows;
+    // Drain the undelivered backlog in insertion order. Rows are NOT marked delivered here —
+    // the client's ack does that — so a socket that dies mid-backlog picks the same rows up
+    // on its next reconnect instead of losing them. Paginating by rowid lets this terminate
+    // without the marking side effect.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut after_rowid: i64 = 0;
     let mut rounds = 0u32;
-    while !batch.is_empty() && rounds < BACKLOG_DRAIN_MAX_ROUNDS {
+    loop {
+        let (batch, next_rowid) = fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid).await;
+        if batch.is_empty() {
+            break;
+        }
+        after_rowid = next_rowid;
         rounds += 1;
         let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-        let messages: Vec<serde_json::Value> = batch.iter().map(|r| r.to_json()).collect();
+        let messages: Vec<serde_json::Value> = batch.iter().map(|r| {
+            seen.insert(r.id.clone());
+            r.to_json()
+        }).collect();
         let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
         if socket.send(Message::Text(serde_json::to_string(&wrapper).unwrap_or_default().into())).await.is_err() {
             tracing::info!("[ws] Client disconnected (user_id={user_id})");
             return;
         }
 
-        for row in &batch {
-            sqlx::query("UPDATE push_messages SET delivered = 1 WHERE id = ?")
-                .bind(&row.id)
-                .execute(&state.pool).await.ok();
-        }
-
-        if !has_more {
+        if !has_more || rounds >= BACKLOG_DRAIN_MAX_ROUNDS {
             break;
         }
-        batch = sqlx::query_as(
-            r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
-                      pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
-                      t.name as topic_name, t.display_name as topic_display_name, t.description as topic_description, t.icon as topic_icon
-               FROM push_messages pm
-               LEFT JOIN topics t ON t.id = pm.topic_id
-               WHERE pm.user_id = ? AND pm.delivered = 0
-                 AND (pm.client_uuid = ? OR ? = '')
-               ORDER BY pm.created_at ASC LIMIT ?"#
-        )
-        .bind(user_id).bind(&client_uuid).bind(&client_uuid).bind(BACKLOG_BATCH_LIMIT)
-        .fetch_all(&state.pool).await.unwrap_or_default();
     }
-
-    // Subscribe to real-time messages
-    let mut rx = state.push_state.subscribe(&client_uuid).await;
 
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 match msg {
                     Ok(data) => {
+                        // `seen` drops rows that were both broadcast live and already sent
+                        // in the backlog above (they overlap by design now that we subscribe
+                        // first).
+                        if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
+                            if seen.contains(id) {
+                                continue;
+                            }
+                        }
                         // Wrap single message as {"data": [msg]}
                         let wrapper = serde_json::json!({"data": [data]});
                         let text = serde_json::to_string(&wrapper).unwrap_or_default();
