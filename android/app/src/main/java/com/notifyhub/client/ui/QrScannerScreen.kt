@@ -46,6 +46,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
+/**
+ * Payload scanned from a connect QR code.
+ *
+ * `@Keep`: this is instantiated only by `Gson.fromJson`, which R8 cannot see. Without the
+ * annotation the release build marks it abstract and Gson throws at scan time — see the matching
+ * rule in proguard-rules.pro.
+ */
+@androidx.annotation.Keep
 data class QrConnectData(
     val serverUrl: String,
     val username: String = "",
