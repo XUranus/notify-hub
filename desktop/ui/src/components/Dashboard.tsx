@@ -328,7 +328,7 @@ const MessageFullCard = React.memo(function MessageFullCard({ m, isSelectMode, i
 const CARD_EST_HEIGHT = 150  // initial estimate for card height before measurement
 
 export function Dashboard({ app }: Props) {
-  const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, MSG_HEIGHT, TOPIC_CARD_HEIGHT, newMsgIds } = app
+  const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, MSG_HEIGHT, TOPIC_CARD_HEIGHT, fontScale, newMsgIds } = app
 
   const [scrollTop, setScrollTop] = useState(0)
   const [cardScrollTop, setCardScrollTop] = useState(0)
@@ -367,9 +367,14 @@ export function Dashboard({ app }: Props) {
     ? topicGroups.length === 0
     : displayMessages.length === 0
 
+  // Slot heights scale with the font-size setting: the cards' text is rem,
+  // so a fixed-px slot overlaps its neighbour at any setting above the base.
+  const msgSlot = MSG_HEIGHT * fontScale
+  const topicSlot = TOPIC_CARD_HEIGHT * fontScale
+
   const viewportHeight = app.viewMode === 'topics' && !app.topicDetailKey
-    ? topicGroups.length * TOPIC_CARD_HEIGHT
-    : displayMessages.length * MSG_HEIGHT
+    ? topicGroups.length * topicSlot
+    : displayMessages.length * msgSlot
 
   // ── Scroll handler for virtual scrolling (rAF-throttled) ──
   const handleScroll = useCallback(() => {
@@ -392,7 +397,7 @@ export function Dashboard({ app }: Props) {
   }, [handleScroll])
 
   // Compute visible range for virtual scrolling
-  const itemHeight = (app.viewMode === 'topics' && !app.topicDetailKey) ? TOPIC_CARD_HEIGHT : MSG_HEIGHT
+  const itemHeight = (app.viewMode === 'topics' && !app.topicDetailKey) ? topicSlot : msgSlot
   const startIndex = Math.max(0, Math.floor(scrollTop / itemHeight) - 5)
   const endIndex = Math.min(
     (app.viewMode === 'topics' && !app.topicDetailKey ? topicGroups.length : displayMessages.length),
@@ -829,14 +834,14 @@ export function Dashboard({ app }: Props) {
                 ) : app.viewMode === 'topics' && !app.topicDetailKey ? (
                   // Topic list view with virtual scrolling
                   topicGroups.slice(startIndex, endIndex).map((group: TopicGroup, i: number) => (
-                    <div key={group.key} style={{ position: 'absolute', top: (startIndex + i) * TOPIC_CARD_HEIGHT, left: 0, right: 0, height: TOPIC_CARD_HEIGHT }}>
+                    <div key={group.key} style={{ position: 'absolute', top: (startIndex + i) * topicSlot, left: 0, right: 0, height: topicSlot }}>
                       <TopicCard group={group} T={T} formatRelativeTime={formatRelativeTime} onDelete={setDeleteTopicTarget} />
                     </div>
                   ))
                 ) : (
                   // Message list view (or topic detail) with virtual scrolling
                   displayMessages.slice(startIndex, endIndex).map((m: Message, i: number) => (
-                    <div key={m.id} style={{ position: 'absolute', top: (startIndex + i) * MSG_HEIGHT, left: 0, right: 0, height: MSG_HEIGHT }}>
+                    <div key={m.id} style={{ position: 'absolute', top: (startIndex + i) * msgSlot, left: 0, right: 0, height: msgSlot }}>
                       <MessageCard
                         m={m}
                         isSelectMode={app.selectMode}

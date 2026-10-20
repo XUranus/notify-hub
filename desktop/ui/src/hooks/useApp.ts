@@ -27,8 +27,18 @@ export interface TopicGroup {
 }
 
 // ── Constants ──
+// Virtual-scroll slot heights in px, calibrated at the 14px base font.
+// Text is expressed in rem, so the font-size setting scales content
+// height; every consumer must multiply these by fontScale or the slots
+// stop matching their cards once the setting leaves 14 — which is how
+// the topic list ended up overlapping itself.
+// TOPIC_CARD_HEIGHT: the card's content stack is 28px padding + 1px
+// border + (5.186 * fontPx) of text, so 114 is the smallest 14-base
+// slot that still contains it at the minimum setting (12px font ->
+// 96.2px stack in a 97.7px slot).
 const MSG_HEIGHT = 72
-const TOPIC_CARD_HEIGHT = 110
+const TOPIC_CARD_HEIGHT = 114
+const BASE_FONT_SIZE = 14
 const COLOR_SCHEMES = ['purple', 'blue', 'teal', 'green', 'orange', 'rose']
 
 export function useApp() {
@@ -71,6 +81,9 @@ export function useApp() {
   ]
   const [fontSize, setFontSizeState] = useState<string>(() => localStorage.getItem('nh_font_size') || '14')
   const [fontFamily, setFontFamilyState] = useState<string>(() => localStorage.getItem('nh_font_family') || '')
+  // rem values resolve against the root font-size, which applyFont sets to
+  // the user's choice — so all rem-sized content scales by this factor.
+  const fontScale = (parseFloat(fontSize) || BASE_FONT_SIZE) / BASE_FONT_SIZE
 
   const applyFont = useCallback((size: string, family: string) => {
     const root = document.documentElement
@@ -435,7 +448,7 @@ export function useApp() {
     // Helpers
     escHtml, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic,
     // Constants
-    MSG_HEIGHT, TOPIC_CARD_HEIGHT,
+    MSG_HEIGHT, TOPIC_CARD_HEIGHT, fontScale,
     // Modals
     settingsOpen, setSettingsOpen, composeOpen, setComposeOpen, quickSendOpen, setQuickSendOpen,
     offlineOpen, setOfflineOpen, deleteModalOpen, setDeleteModalOpen, deleteModalText, deleteModalCallback,
