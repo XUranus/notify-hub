@@ -401,12 +401,6 @@ fun MainScreen(
     // disposes when a message opens, making a pending undo invisible and unrecoverable.
     androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
 
-    // Undo snackbar host for the detail view, which has no Scaffold of its own.
-    SnackbarHost(
-        hostState = snackbarHostState,
-        modifier = Modifier.align(Alignment.BottomCenter)
-    )
-
     AnimatedContent(
         targetState = selectedMessage?.id,
         transitionSpec = {
@@ -1417,6 +1411,14 @@ fun MainScreen(
 
     } // else (not detail)
     } // AnimatedContent
+
+    // Undo snackbar host for the detail view, which has no Scaffold of its own. Composed after the
+    // AnimatedContent: a Box paints children in composition order, so declared first it sat under
+    // the Scaffold's opaque surface and never reached the screen.
+    SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier.align(Alignment.BottomCenter)
+    )
     } // Box (hosts the undo snackbar above list and detail alike)
 }
 
