@@ -297,6 +297,7 @@ async fn fetch_image_data_url(url: String) -> Result<String, String> {
 struct TrayMenuItems {
     status: MenuItem<tauri::Wry>,
     unread: MenuItem<tauri::Wry>,
+    toggle: MenuItem<tauri::Wry>,
     translations: TrayTranslations,
 }
 
@@ -761,28 +762,32 @@ fn get_tray_translations(locale: &str) -> TrayTranslations {
         "zh" => TrayTranslations {
             connecting: "● 连接中...".to_string(),
             no_unread: "没有未读".to_string(),
-            toggle_window: "切换窗口".to_string(),
+            show_window: "显示窗口".to_string(),
+            hide_window: "隐藏窗口".to_string(),
             reconnect: "重新连接".to_string(),
             quit: "退出".to_string(),
         },
         "ja" => TrayTranslations {
             connecting: "● 接続中...".to_string(),
             no_unread: "未読なし".to_string(),
-            toggle_window: "ウィンドウ切替".to_string(),
+            show_window: "ウィンドウを表示".to_string(),
+            hide_window: "ウィンドウを隠す".to_string(),
             reconnect: "再接続".to_string(),
             quit: "終了".to_string(),
         },
         "ko" => TrayTranslations {
             connecting: "● 연결 중...".to_string(),
             no_unread: "읽지 않음 없음".to_string(),
-            toggle_window: "창 전환".to_string(),
+            show_window: "창 표시".to_string(),
+            hide_window: "창 숨기기".to_string(),
             reconnect: "재연결".to_string(),
             quit: "종료".to_string(),
         },
         _ => TrayTranslations {
             connecting: "● Connecting...".to_string(),
             no_unread: "No unread".to_string(),
-            toggle_window: "Toggle Window".to_string(),
+            show_window: "Show Window".to_string(),
+            hide_window: "Hide Window".to_string(),
             reconnect: "Reconnect".to_string(),
             quit: "Quit".to_string(),
         },
@@ -793,7 +798,8 @@ fn get_tray_translations(locale: &str) -> TrayTranslations {
 struct TrayTranslations {
     connecting: String,
     no_unread: String,
-    toggle_window: String,
+    show_window: String,
+    hide_window: String,
     reconnect: String,
     quit: String,
 }
@@ -955,6 +961,24 @@ fn dock_window_to_right(win: &tauri::WebviewWindow, animate: bool) {
     });
 }
 
+/// Point the tray menu's window action at the state the window is actually in:
+/// visible window -> "Hide Window", hidden window -> "Show Window".
+// NOTE: GTK only applies show()/hide() after the current callback tick, so
+// is_visible() read right after an operation returns the stale pre-op value
+// (observed on the tray-menu toggle path). Callers pass the known post-op
+// state instead of querying it here.
+fn update_toggle_window_label(app: &tauri::AppHandle, visible: bool) {
+    let Some(items) = app.try_state::<TrayMenuItems>() else {
+        return;
+    };
+    let label = if visible {
+        &items.translations.hide_window
+    } else {
+        &items.translations.show_window
+    };
+    let _ = items.toggle.set_text(label);
+}
+
 fn toggle_docked_window(win: &tauri::WebviewWindow) {
     let visible = win.is_visible().unwrap_or(false);
     info!(
@@ -962,15 +986,17 @@ fn toggle_docked_window(win: &tauri::WebviewWindow) {
         visible,
         if visible { "hide" } else { "dock/show" }
     );
+    let new_visible = !visible;
     if visible {
         let _ = win.hide();
     } else {
         dock_window_to_right(win, false);
     }
     info!(
-        "[window] toggle done: is_visible={}",
-        win.is_visible().unwrap_or(false)
+        "[window] toggle done: window_visible={}",
+        new_visible
     );
+    update_toggle_window_label(win.app_handle(), new_visible);
 }
 
 fn main() {
@@ -1016,6 +1042,7 @@ fn main() {
                 info!("[window] CloseRequested on {} -> hide", window.label());
                 window.hide().ok();
                 api.prevent_close();
+                update_toggle_window_label(window.app_handle(), false);
             }
         })
         .setup(|app| {
@@ -1154,7 +1181,7 @@ fn main() {
             let status_item = MenuItem::with_id(app, "status", &tray_i18n.connecting, false, None::<&str>)?;
             let unread_item = MenuItem::with_id(app, "unread", &tray_i18n.no_unread, false, None::<&str>)?;
             let separator1 = PredefinedMenuItem::separator(app)?;
-            let toggle_item = MenuItem::with_id(app, "toggle", &tray_i18n.toggle_window, true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(app, "toggle", &tray_i18n.hide_window, true, None::<&str>)?;
             let reconnect_item = MenuItem::with_id(app, "reconnect", &tray_i18n.reconnect, true, None::<&str>)?;
             let separator2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", &tray_i18n.quit, true, None::<&str>)?;
@@ -1165,7 +1192,7 @@ fn main() {
                 .map(|i| i.clone())
                 .expect("app icon not found");
 
-            app.manage(TrayMenuItems { status: status_item, unread: unread_item, translations: tray_i18n });
+            app.manage(TrayMenuItems { status: status_item, unread: unread_item, toggle: toggle_item, translations: tray_i18n });
 
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
@@ -1191,6 +1218,14 @@ fn main() {
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click { button, button_state, .. } = event {
                         info!("[window] tray icon click: button={:?} state={:?}", button, button_state);
+                    }
+                    if let TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Down, .. } = event {
+                        // Resting is_visible() is accurate (staleness only affects
+                        // reads made in the same tick as a show/hide).
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let visible = win.is_visible().unwrap_or(false);
+                            update_toggle_window_label(tray.app_handle(), visible);
+                        }
                     }
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                         info!("[window] tray icon left-click up -> toggle");
@@ -1223,6 +1258,8 @@ fn main() {
             if let Some(win) = app.get_webview_window("main") {
                 dock_window_to_right(&win, true);
             }
+            // The window is visible now, so the tray menu must offer "Hide Window".
+            update_toggle_window_label(app.handle(), true);
 
             Ok(())
         })
