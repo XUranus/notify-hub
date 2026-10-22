@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react'
+import { useState, useCallback, useEffect, useRef, startTransition } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { detectLang, getTranslations, type Locale, type Translations } from '../lib/i18n'
 import {
@@ -127,7 +127,8 @@ export function useApp() {
     const modes = ['messages', 'topics', 'cards']
     const currentIndex = modes.indexOf(viewMode)
     const newMode = modes[(currentIndex + 1) % modes.length]
-    setViewMode(newMode)
+    // Transition so the click paints before the (heavier) card view commits
+    startTransition(() => setViewMode(newMode))
     localStorage.setItem('viewMode', newMode)
   }, [viewMode, setViewMode])
 

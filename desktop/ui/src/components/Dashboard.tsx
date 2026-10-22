@@ -14,6 +14,53 @@ function fetchImageDataUrlCached(url: string): Promise<string> {
   return imageDataCache.get(url)!
 }
 
+// ── Rendered body-HTML cache ──
+// The markdown/json passers are regex-heavy, and card view renders every
+// message twice (hidden measurement layer + visible card) and re-renders
+// them on every switch — share results across mounts.
+const bodyHtmlCache = new Map<string, { bodyHtml: string; bodyClass: string }>()
+let bodyHtmlCacheBytes = 0
+const BODY_HTML_CACHE_BUDGET = 16 * 1024 * 1024
+function renderBodyCached(m: Message): { bodyHtml: string; bodyClass: string } {
+  const key = `${m.format}\u0000${m.body || ''}`
+  let hit = bodyHtmlCache.get(key)
+  if (!hit) {
+    if (m.format === 'json') hit = { bodyHtml: renderJsonSyntax(m.body || ''), bodyClass: 'json' }
+    else if (m.format === 'markdown' || m.format === 'md') hit = { bodyHtml: renderMarkdown(m.body || ''), bodyClass: 'markdown' }
+    else if (m.format === 'html') hit = { bodyHtml: m.body || '', bodyClass: 'html-content' }
+    else hit = { bodyHtml: (m.body || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>'), bodyClass: '' }
+    const cost = key.length + hit.bodyHtml.length
+    // evict oldest entries until the new one fits the byte budget
+    while (bodyHtmlCache.size > 0 && bodyHtmlCacheBytes + cost > BODY_HTML_CACHE_BUDGET) {
+      const oldest = bodyHtmlCache.keys().next().value!
+      const old = bodyHtmlCache.get(oldest)!
+      bodyHtmlCacheBytes -= oldest.length + old.bodyHtml.length
+      bodyHtmlCache.delete(oldest)
+    }
+    bodyHtmlCache.set(key, hit)
+    bodyHtmlCacheBytes += cost
+  }
+  return hit
+}
+
+// ── Card height cache ──
+// Keyed by message identity + font scale so re-entering card view with a
+// warm cache skips the skeleton measurement phase entirely.
+const cardHeightCache = new Map<string, number>()
+function cardHeightKey(m: Message, fontScale: number): string {
+  return `${m.id}|${m.body?.length || 0}|${m.format}|${fontScale.toFixed(2)}`
+}
+function getCachedCardHeight(m: Message, fontScale: number): number | undefined {
+  return cardHeightCache.get(cardHeightKey(m, fontScale))
+}
+function setCachedCardHeight(m: Message, fontScale: number, h: number): void {
+  const key = cardHeightKey(m, fontScale)
+  if (cardHeightCache.size >= 4000 && !cardHeightCache.has(key)) {
+    cardHeightCache.delete(cardHeightCache.keys().next().value!)
+  }
+  cardHeightCache.set(key, h)
+}
+
 // ── Avatar component (replaces 3 duplicate avatar renderings) ──
 function Avatar({ icon, name, displayName, className, size }: {
   icon?: string | null; name?: string | null; displayName?: string | null
@@ -254,6 +301,8 @@ function CardImagePreview({ att, T }: { att: { name: string; url: string }; T: a
           src={thumbUrl}
           alt={att.name || 'image'}
           title={att.name || 'image'}
+          loading="lazy"
+          decoding="async"
           onClick={async e => { e.stopPropagation(); try { await api.downloadFile(att.url, att.name || 'image') } catch {} }}
         />
       )}
@@ -262,23 +311,17 @@ function CardImagePreview({ att, T }: { att: { name: string; url: string }; T: a
 }
 
 // ── MessageFullCard component (card view with full content) ──
-const MessageFullCard = React.memo(function MessageFullCard({ m, isSelectMode, isSelected, isNew, T, formatRelativeTime, parseTags, parseAttachment, renderMarkdown, renderJsonSyntax, onMarkRead }: {
+const MessageFullCard = React.memo(function MessageFullCard({ m, isSelectMode, isSelected, isNew, T, formatRelativeTime, parseTags, parseAttachment, onMarkRead }: {
   m: Message; isSelectMode: boolean; isSelected: boolean; isNew: boolean
   T: any; formatRelativeTime: (d: string) => string
   parseTags: (m: Message) => string[]; parseAttachment: (m: Message) => any
-  renderMarkdown: (s: string) => string; renderJsonSyntax: (s: string) => string
   onMarkRead: (id: string) => void
 }) {
   const tags = useMemo(() => parseTags(m), [m, parseTags])
   const att = useMemo(() => parseAttachment(m), [m, parseAttachment])
   const relTime = useMemo(() => formatRelativeTime(m.received_at), [m.received_at, formatRelativeTime])
 
-  const { bodyHtml, bodyClass } = useMemo(() => {
-    if (m.format === 'json') return { bodyHtml: renderJsonSyntax(m.body || ''), bodyClass: 'json' }
-    if (m.format === 'markdown' || m.format === 'md') return { bodyHtml: renderMarkdown(m.body || ''), bodyClass: 'markdown' }
-    if (m.format === 'html') return { bodyHtml: m.body || '', bodyClass: 'html-content' }
-    return { bodyHtml: (m.body || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>'), bodyClass: '' }
-  }, [m.body, m.format, renderMarkdown, renderJsonSyntax])
+  const { bodyHtml, bodyClass } = useMemo(() => renderBodyCached(m), [m])
 
   return (
     <div className={`msg-full-card ${!m.read ? 'unread' : ''} ${isSelected ? 'selected' : ''} ${isNew ? 'msg-new' : ''}`} data-id={m.id} onClick={() => { if (!m.read) onMarkRead(m.id) }}>
@@ -326,6 +369,7 @@ const MessageFullCard = React.memo(function MessageFullCard({ m, isSelectMode, i
 })
 
 const CARD_EST_HEIGHT = 150  // initial estimate for card height before measurement
+const MEASURE_CHUNK = 25  // hidden cards mounted per frame during the measurement phase
 
 export function Dashboard({ app }: Props) {
   const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, MSG_HEIGHT, TOPIC_CARD_HEIGHT, fontScale, newMsgIds } = app
@@ -336,6 +380,10 @@ export function Dashboard({ app }: Props) {
   const rafRef = useRef<number>(0)
   const [cardHeights, setCardHeights] = useState<Record<string, number>>({})
   const [cardsMeasured, setCardsMeasured] = useState(false)
+  const [measureQueue, setMeasureQueue] = useState<string[]>([])
+  const [measureRendered, setMeasureRendered] = useState(0)
+  const pendingHeightsRef = useRef<Record<string, number>>({})
+  const prevFontScaleRef = useRef(fontScale)
   const [containerHeight, setContainerHeight] = useState(600)
   const [showScrollTop, setShowScrollTop] = useState(false)
   const [viewVisible, setViewVisible] = useState(true)
@@ -362,6 +410,12 @@ export function Dashboard({ app }: Props) {
     }
     return { topicGroups: [], displayMessages: filtered, detailTopicGroup: null }
   }, [app.viewMode, app.topicDetailKey, filtered, groupMessagesByTopic])
+
+  const msgById = useMemo(() => {
+    const map = new Map<string, Message>()
+    for (const m of displayMessages) map.set(m.id, m)
+    return map
+  }, [displayMessages])
 
   const isEmpty = app.viewMode === 'topics' && !app.topicDetailKey
     ? topicGroups.length === 0
@@ -436,30 +490,89 @@ export function Dashboard({ app }: Props) {
     return () => { el.removeEventListener('scroll', handleCardScroll); if (rafRef.current) cancelAnimationFrame(rafRef.current) }
   }, [isCardsView, handleCardScroll])
 
-  // Measure card heights (Phase 1 — initial measurement)
+  // Record measured heights into a ref; a single state update is flushed
+  // when the chunk queue drains (see the driver below).
   const measureCard = useCallback((id: string, el: HTMLDivElement | null) => {
     if (!el) return
-    const h = el.getBoundingClientRect().height
-    setCardHeights(prev => {
-      if (prev[id] === h) return prev
-      return { ...prev, [id]: h }
-    })
+    pendingHeightsRef.current[id] = el.getBoundingClientRect().height
   }, [])
 
-  // Mark measurement complete after render
-  useEffect(() => {
-    if (isCardsView && displayMessages.length > 0) {
-      requestAnimationFrame(() => setCardsMeasured(true))
-    }
-  }, [isCardsView, displayMessages.length])
-
-  // Reset measurement when switching views
+  // Seed card heights from the cache and queue only what still needs
+  // measuring. A fully cached re-entry skips the skeleton phase entirely.
   useEffect(() => {
     if (!isCardsView) {
       setCardsMeasured(false)
       setCardHeights({})
+      setMeasureQueue([])
+      setMeasureRendered(0)
+      pendingHeightsRef.current = {}
+      return
     }
-  }, [isCardsView])
+    const fontChanged = prevFontScaleRef.current !== fontScale
+    if (fontChanged) {
+      prevFontScaleRef.current = fontScale
+      setCardsMeasured(false)
+      pendingHeightsRef.current = {}
+    }
+    const queue: string[] = []
+    for (const m of displayMessages) {
+      if (getCachedCardHeight(m, fontScale) == null) queue.push(m.id)
+    }
+    setMeasureQueue(queue)
+    // the queue is rebuilt from scratch, so the window index restarts too
+    setMeasureRendered(0)
+    setCardHeights(prev => {
+      const base = fontChanged ? {} : prev
+      const merged: Record<string, number> = {}
+      for (const m of displayMessages) {
+        const h = base[m.id] ?? getCachedCardHeight(m, fontScale)
+        if (h != null) merged[m.id] = h
+      }
+      const baseLen = Object.keys(base).length
+      if (baseLen === Object.keys(merged).length) {
+        let same = true
+        for (const id in merged) { if (base[id] !== merged[id]) { same = false; break } }
+        if (same) return prev
+      }
+      return merged
+    })
+    // Only drop back to skeletons when entering the view with uncached
+    // messages; messages arriving later are measured in the background.
+    if (queue.length === 0) setCardsMeasured(true)
+  }, [isCardsView, displayMessages, fontScale])
+
+  // Chunked measurement driver: mount a window of hidden cards per frame
+  // and collect heights through the ref callbacks. The old approach
+  // mounted every card in a single commit, freezing the UI for ~1s on
+  // long lists; this keeps each frame small so the skeleton screen (and
+  // the rest of the UI) stays responsive.
+  useEffect(() => {
+    if (!isCardsView) return
+    if (measureRendered < measureQueue.length) {
+      const raf = requestAnimationFrame(() => {
+        setMeasureRendered(n => Math.min(n + MEASURE_CHUNK, measureQueue.length))
+      })
+      return () => cancelAnimationFrame(raf)
+    }
+    if (measureQueue.length === 0) return
+    const pending = pendingHeightsRef.current
+    pendingHeightsRef.current = {}
+    for (const id in pending) {
+      const m = msgById.get(id)
+      if (m) setCachedCardHeight(m, fontScale, pending[id])
+    }
+    if (Object.keys(pending).length > 0) {
+      setCardHeights(prev => {
+        let changed = false
+        const next = { ...prev }
+        for (const id in pending) {
+          if (next[id] !== pending[id]) { next[id] = pending[id]; changed = true }
+        }
+        return changed ? next : prev
+      })
+    }
+    startTransition(() => setCardsMeasured(true))
+  }, [isCardsView, measureQueue, measureRendered, fontScale, msgById])
 
   // Card virtual scroll: compute visible range with dynamic heights
   const cardTotalHeight = useMemo(() => {
@@ -524,6 +637,8 @@ export function Dashboard({ app }: Props) {
         const id = (entry.target as HTMLElement).dataset.cardId
         if (!id) continue
         const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height
+        const m = msgById.get(id)
+        if (m) setCachedCardHeight(m, fontScale, h)
         setCardHeights(prev => {
           if (prev[id] === h) return prev
           return { ...prev, [id]: h }
@@ -533,7 +648,7 @@ export function Dashboard({ app }: Props) {
     // Observe all currently rendered card wrappers
     cardRefs.current.forEach(el => { if (el) observer.observe(el) })
     return () => observer.disconnect()
-  }, [cardsMeasured, isCardsView, cardVirtualRange.startIndex, cardVirtualRange.endIndex])
+  }, [cardsMeasured, isCardsView, cardVirtualRange.startIndex, cardVirtualRange.endIndex, fontScale, msgById])
 
   // ── Click handler with event delegation ──
   const handleViewportClick = useCallback(async (e: React.MouseEvent) => {
@@ -611,12 +726,8 @@ export function Dashboard({ app }: Props) {
   // ── Detail body memo (for renderDetail) ──
   const detailBody = useMemo(() => {
     if (!app.detailMsg) return { bodyHtml: '', bodyClass: '' }
-    const m = app.detailMsg
-    if (m.format === 'json') return { bodyHtml: renderJsonSyntax(m.body), bodyClass: 'json' }
-    if (m.format === 'markdown' || m.format === 'md') return { bodyHtml: renderMarkdown(m.body), bodyClass: 'markdown' }
-    if (m.format === 'html') return { bodyHtml: m.body || '', bodyClass: 'html-content' }
-    return { bodyHtml: (m.body || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>'), bodyClass: '' }
-  }, [app.detailMsg, renderMarkdown, renderJsonSyntax])
+    return renderBodyCached(app.detailMsg)
+  }, [app.detailMsg])
 
   // ── Detail view ──
   const renderDetail = useCallback(() => {
@@ -667,7 +778,7 @@ export function Dashboard({ app }: Props) {
           {m.body && (
           <div className="detail-content-card">
             <div className="detail-content-header">
-              <span className="detail-format-label">{m.format === 'json' ? '{ } JSON' : m.format === 'markdown' || m.format === 'md' ? 'M↓ Markdown' : m.format === 'html' ? '</> HTML' : 'Content'}</span>
+              <span className="detail-format-label">{m.format === 'json' ? 'JSON' : m.format === 'markdown' || m.format === 'md' ? 'Markdown' : m.format === 'html' ? 'HTML' : 'Content'}</span>
               <button className="copy-btn" title={T.copy} onClick={() => { navigator.clipboard.writeText(m.body || ''); showToast(T.copied, 'success'); const btn = document.querySelector('.detail-content-header .copy-btn'); if (btn) { btn.classList.add('copied'); setTimeout(() => btn.classList.remove('copied'), 1500) } }}>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
               </button>
@@ -757,10 +868,9 @@ export function Dashboard({ app }: Props) {
               isEmpty ? (
                 <EmptyState searchQuery={app.searchQuery} T={T} />
               ) : <>
-                {/* Phase 1: skeleton measuring (all cards rendered hidden, skeletons visible) */}
+                {/* Skeletons while the first measurement pass runs */}
                 {!cardsMeasured && (
                   <div className="cards-measuring" style={{ position: 'relative' }}>
-                    {/* Visible skeleton placeholders */}
                     {Array.from({ length: Math.min(displayMessages.length, 15) }, (_, i) => (
                       <div key={`skel-${i}`} className="skeleton-card">
                         <div className="skeleton-header">
@@ -774,24 +884,30 @@ export function Dashboard({ app }: Props) {
                         <div className="skeleton-body-short" />
                       </div>
                     ))}
-                    {/* Hidden cards for height measurement */}
-                    {displayMessages.map((m: Message) => (
-                      <div key={m.id} ref={el => measureCard(m.id, el)} style={{ visibility: 'hidden', position: 'relative', pointerEvents: 'none' }}>
-                        <MessageFullCard
-                          m={m}
-                          isSelectMode={false}
-                          isSelected={false}
-                          isNew={false}
-                          T={T}
-                          formatRelativeTime={formatRelativeTime}
-                          parseTags={parseTags}
-                          parseAttachment={parseAttachment}
-                          renderMarkdown={renderMarkdown}
-                          renderJsonSyntax={renderJsonSyntax}
-                          onMarkRead={app.markAsRead}
-                        />
-                      </div>
-                    ))}
+                  </div>
+                )}
+                {/* Hidden measurement window: a chunk of cards per frame,
+                    heights collected via ref callbacks (see measureCard) */}
+                {measureRendered < measureQueue.length && (
+                  <div className="cards-measuring-hidden" style={{ position: 'absolute', top: 0, left: 0, right: 0, visibility: 'hidden', pointerEvents: 'none' }}>
+                    {measureQueue.slice(measureRendered, measureRendered + MEASURE_CHUNK).map((id: string) => {
+                      const m = msgById.get(id)
+                      return m ? (
+                        <div key={id} ref={el => measureCard(id, el)} style={{ position: 'relative' }}>
+                          <MessageFullCard
+                            m={m}
+                            isSelectMode={false}
+                            isSelected={false}
+                            isNew={false}
+                            T={T}
+                            formatRelativeTime={formatRelativeTime}
+                            parseTags={parseTags}
+                            parseAttachment={parseAttachment}
+                            onMarkRead={app.markAsRead}
+                          />
+                        </div>
+                      ) : null
+                    })}
                   </div>
                 )}
                 {/* Phase 2: visible cards only */}
@@ -817,8 +933,6 @@ export function Dashboard({ app }: Props) {
                             formatRelativeTime={formatRelativeTime}
                             parseTags={parseTags}
                             parseAttachment={parseAttachment}
-                            renderMarkdown={renderMarkdown}
-                            renderJsonSyntax={renderJsonSyntax}
                             onMarkRead={app.markAsRead}
                           />
                         </div>
