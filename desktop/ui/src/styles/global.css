@@ -355,6 +355,16 @@
     .msg-full-card-body.markdown { font-family: inherit; }
     .msg-full-card-body.json { font-family: 'SF Mono','Fira Code',monospace; font-size: 0.8571rem; }
     .msg-full-card-body.html-content { font-family: inherit; }
+
+    /* MathJax SVG output inside message bodies (see lib/mathjax.ts) */
+    .msg-full-card-body mjx-container,
+    .detail-content-body mjx-container { max-width: 100%; overflow-x: auto; overflow-y: hidden; white-space: normal; }
+    .msg-full-card-body mjx-container[display="true"],
+    .detail-content-body mjx-container[display="true"] { display: block; text-align: center; margin: 8px 0; }
+    .msg-full-card-body mjx-container svg,
+    .detail-content-body mjx-container svg { max-width: 100%; }
+    .msg-full-card-body .math-error,
+    .detail-content-body .math-error { white-space: pre-wrap; color: var(--error); font-family: 'SF Mono','Fira Code',monospace; font-size: 0.8571rem; }
     .msg-full-card-attachment { margin-top: 8px; padding: 6px 10px; background: var(--surface-variant); border-radius: 6px; font-size: 0.8571rem; color: var(--text3); }
     .msg-full-card-image { margin-top: 8px; border-radius: 8px; overflow: hidden; background: var(--bg); border: 1px solid var(--border); width: 100%; box-sizing: border-box; }
     .msg-full-card-image .att-image-loading { display: flex; align-items: center; justify-content: center; height: 80px; color: var(--text3); font-size: 0.9286rem; }

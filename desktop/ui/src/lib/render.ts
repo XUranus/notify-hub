@@ -1,3 +1,5 @@
+import { renderMath } from './mathjax'
+
 export function escapeHtml(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
@@ -21,12 +23,32 @@ export function parseTags(raw: unknown): string[] {
 }
 
 export function renderMarkdown(md: string): string {
-  let html = escapeHtml(md)
-  // Code blocks (must be first to avoid inner processing)
-  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_match, lang: string, code: string) => {
-    const highlighted = highlightCode(code, lang)
-    return `<pre><code class="lang-${lang}">${highlighted}</code></pre>`
+  // 1. Fenced code blocks — pulled out first so math and inline syntax
+  //    inside them stay literal. Content is escaped before highlighting,
+  //    matching the old pipeline where escapeHtml ran over the whole text.
+  const codeParts: string[] = []
+  let text = md.replace(/```(\w*)\n([\s\S]*?)```/g, (_match, lang: string, code: string) => {
+    const highlighted = highlightCode(escapeHtml(code), lang)
+    codeParts.push(`<pre><code class="lang-${lang}">${highlighted}</code></pre>`)
+    return `${codeParts.length - 1}`
   })
+
+  // 2. Math — extracted before escapeHtml so TeX backslashes survive, and
+  //    stashed as placeholders so the markdown passes below can't mangle
+  //    the segments (e.g. _ in x_1 becoming <em>).
+  const mathParts: string[] = []
+  const stashMath = (html: string) => { mathParts.push(html); return `${mathParts.length - 1}` }
+  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_m, tex: string) => stashMath(renderMath(tex.trim(), true)))
+  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_m, tex: string) => stashMath(renderMath(tex.trim(), true)))
+  text = text.replace(/\\\(([\s\S]+?)\\\)/g, (_m, tex: string) => stashMath(renderMath(tex.trim(), false)))
+  // Inline $...$: skip \$ escapes, newlines, and currency-like usage
+  // (delimiters must hug their content: "$5 and $6" stays literal).
+  text = text.replace(/(?<!\\)\$([^$\n]+?)\$/g, (m, inner: string) => {
+    if (!inner || inner.trim() !== inner) return m
+    return stashMath(renderMath(inner, false))
+  })
+
+  let html = escapeHtml(text)
   // Tables
   html = html.replace(/(?:^|\n)((?:\|[^\n]+\|\n)+)/g, (_match, tableBlock: string) => {
     const lines = tableBlock.trim().split('\n')
@@ -71,6 +93,9 @@ export function renderMarkdown(md: string): string {
   html = html.replace(/\n/g, '<br>')
   // Remove <br> immediately after <hr>
   html = html.replace(/<hr><br>/g, '<hr>')
+  // Restore stashed code blocks and rendered math
+  html = html.replace(/(\d+)/g, (_m, i: string) => codeParts[+i] ?? '')
+  html = html.replace(/(\d+)/g, (_m, i: string) => mathParts[+i] ?? '')
   return html
 }
 
