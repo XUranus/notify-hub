@@ -195,15 +195,17 @@ const MessageCard = React.memo(function MessageCard({ m, isSelectMode, isSelecte
       <div className="msg-content" data-id={m.id}>
         <div className="msg-title-row">
           <span className="msg-title-text">{m.title || T.untitled}</span>
-          <span className="msg-time">{relTime}</span>
-          <div className="msg-actions">
-            <span className={`msg-flag-icon ${m.flagged ? 'flagged' : ''}`} data-action="flag" data-id={m.id} title={m.flagged ? T.unflag : T.flag}>⚑</span>
-            <button className="msg-del-btn" data-action="delete" data-id={m.id} title={T.delete}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
-            </button>
-          </div>
         </div>
         <div className="msg-body-preview">{(m.body || '').substring(0, 200)}</div>
+      </div>
+      <div className="msg-time-col">
+        <span className="msg-time">{relTime}</span>
+        <div className="msg-time-actions">
+          <span className={`msg-flag-icon ${m.flagged ? 'flagged' : ''}`} data-action="flag" data-id={m.id} title={m.flagged ? T.unflag : T.flag}>⚑</span>
+          <button className="msg-del-btn" data-action="delete" data-id={m.id} title={T.delete}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+          </button>
+        </div>
       </div>
       {thumbUrl && (
         <img className="msg-thumb" src={thumbUrl} alt="" />
@@ -248,12 +250,14 @@ function TopicCard({ group, T, formatRelativeTime, onDelete }: {
         {topicDesc && <div className="topic-desc">{topicDesc}</div>}
         {lastMsgPreview && <div className="topic-preview">{lastMsgPreview}</div>}
       </div>
-      <span className="topic-time">{relTime}</span>
-      {onDelete && (
-        <button className="topic-del-btn" title={T.clearMessages} onClick={(e) => { e.stopPropagation(); onDelete(group) }}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-        </button>
-      )}
+      <div className="topic-time-col">
+        <span className="topic-time">{relTime}</span>
+        {onDelete && (
+          <button className="topic-del-btn" title={T.clearMessages} onClick={(e) => { e.stopPropagation(); onDelete(group) }}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+        )}
+      </div>
     </div>
   )
 }

@@ -285,8 +285,9 @@
     .topic-unread-badge { font-size: 0.7143rem; font-weight: 700; padding: 1px 7px; border-radius: 10px; background: var(--error); color: #fff; flex-shrink: 0; }
     .topic-desc { font-size: 0.8571rem; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
     .topic-preview { font-size: 0.8571rem; color: var(--text2); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin-top: 2px; line-height: 1.4; }
-    .topic-time { font-size: 0.7857rem; color: var(--text3); white-space: nowrap; flex-shrink: 0; }
-    .topic-del-btn { display: none; background: none; border: none; color: var(--text3); cursor: pointer; padding: 4px; border-radius: 4px; flex-shrink: 0; transition: color 0.15s, background 0.15s; }
+    .topic-time-col { position: relative; flex-shrink: 0; }
+    .topic-time { font-size: 0.7857rem; color: var(--text3); white-space: nowrap; }
+    .topic-del-btn { display: none; position: absolute; top: calc(100% + 2px); left: 50%; transform: translateX(-50%); background: none; border: none; color: var(--text3); cursor: pointer; padding: 4px; border-radius: 4px; transition: color 0.15s, background 0.15s; }
     .topic-card:hover .topic-del-btn { display: flex; }
     .topic-del-btn:hover { color: var(--error); background: rgba(239,68,68,0.1); }
 
@@ -304,6 +305,11 @@
     .msg-meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap; }
     .msg-time { font-size: 0.7857rem; color: var(--text3); white-space: nowrap; flex-shrink: 0; }
     .msg-card.unread .msg-time { color: var(--accent); font-weight: 700; }
+    .msg-time-col { position: relative; flex-shrink: 0; align-self: flex-start; }
+    .msg-time-actions { display: flex; position: absolute; top: calc(100% + 2px); left: 50%; transform: translateX(-50%); flex-direction: column; align-items: center; gap: 2px; visibility: hidden; }
+    .msg-card:hover .msg-time-actions { visibility: visible; }
+    /* a flagged message keeps its flag visible (and clickable) on mouse-out */
+    .msg-time-actions .msg-flag-icon.flagged { visibility: visible; }
     .msg-level-badge { font-size: 0.6429rem; font-weight: 700; text-transform: uppercase; padding: 2px 8px; border-radius: 10px; white-space: nowrap; }
     .msg-info-col { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex-shrink: 0; }
     .msg-info-col .msg-att-icon { font-size: 0.9286rem; }
@@ -325,8 +331,6 @@
     .msg-flag-icon.flagged, .msg-card:hover .msg-flag-icon.flagged, .msg-full-card:hover .msg-flag-icon.flagged { opacity: 1; }
     .msg-flag-icon.pop { animation: flagPop 0.35s cubic-bezier(0.34,1.56,0.64,1); }
     .msg-att-icon { font-size: 0.7857rem; color: var(--text3); }
-    .msg-actions { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 0.15s; flex-shrink: 0; }
-    .msg-card:hover .msg-actions, .msg-full-card:hover .msg-actions { opacity: 1; }
     .msg-del-btn { background: none; border: none; color: var(--text3); cursor: pointer; padding: 4px; border-radius: 4px; transition: all 0.15s, transform 0.1s; }
     .msg-del-btn:hover { color: var(--error); background: var(--error-soft); transform: scale(1.15); }
     .msg-del-btn:active { transform: scale(0.85); }
