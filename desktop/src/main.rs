@@ -834,6 +834,37 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+/// True if `pid` looks like a notifyhub-client process. Guards against PID
+/// reuse: a stale lock pointing at an unrelated process must neither block
+/// startup nor be suggested as a kill target.
+fn is_notifyhub_process(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // cmdline is NUL-separated; the executable path contains the binary name.
+        std::fs::read_to_string(format!("/proc/{}/cmdline", pid))
+            .map(|s| s.contains("notifyhub"))
+            .unwrap_or(false)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("notifyhub"))
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// The lock is occupied by another running instance of this app.
+fn occupied_by_other_instance(pid: u32) -> bool {
+    pid != std::process::id() && is_process_alive(pid) && is_notifyhub_process(pid)
+}
+
 /// Try to acquire single-instance lock. Returns Ok(lock) on success, Err(existing_pid) if another instance is running.
 fn acquire_lock() -> Result<LockGuard, u32> {
     let path = lock_path();
@@ -842,7 +873,7 @@ fn acquire_lock() -> Result<LockGuard, u32> {
     if path.exists() {
         if let Ok(content) = std::fs::read_to_string(&path) {
             if let Ok(pid) = content.trim().parse::<u32>() {
-                if pid != std::process::id() && is_process_alive(pid) {
+                if occupied_by_other_instance(pid) {
                     return Err(pid);
                 }
             }
@@ -855,7 +886,7 @@ fn acquire_lock() -> Result<LockGuard, u32> {
     // Verify we won the race (double-check)
     if let Ok(content) = std::fs::read_to_string(&path) {
         if let Ok(pid) = content.trim().parse::<u32>() {
-            if pid != std::process::id() && is_process_alive(pid) {
+            if occupied_by_other_instance(pid) {
                 return Err(pid);
             }
         }
@@ -1023,6 +1054,10 @@ fn main() {
         Ok(lock) => lock,
         Err(pid) => {
             error!("Another instance is already running (PID {}). Exiting.", pid);
+            println!("notifyhub-client is already running (PID {}).", pid);
+            println!("A new instance cannot start. To proceed, either:");
+            println!("  kill {}", pid);
+            println!("  rm -f {}", lock_path().display());
             std::process::exit(0);
         }
     };
