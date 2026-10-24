@@ -1,5 +1,6 @@
 import { useApp } from './hooks/useApp'
 import { TitleBar } from './components/TitleBar'
+import { BootView } from './components/BootView'
 import { ConnectView } from './components/ConnectView'
 import { Dashboard } from './components/Dashboard'
 import { SettingsModal } from './components/SettingsModal'
@@ -40,6 +41,10 @@ export default function App() {
         topicDetailKey={app.topicDetailKey}
         dndActive={app.dndActive}
       />
+
+      {app.currentView === 'boot' && (
+        <BootView T={app.T} />
+      )}
 
       {app.currentView === 'connect' && (
         <ConnectView T={app.T} onConnect={app.handleConnect} showToast={app.showToast} />

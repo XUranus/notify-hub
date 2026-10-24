@@ -806,7 +806,7 @@ export function Dashboard({ app }: Props) {
   }, [app.detailMsg, T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, detailBody])
 
   return (
-    <div className="view active" id="viewDashboard">
+    <div className="view active view-enter" id="viewDashboard">
       {/* Search bar - conditionally shown */}
       {app.showSearch && (
         <div className="search-box" id="toolbarArea" style={{marginBottom:'8px'}}>

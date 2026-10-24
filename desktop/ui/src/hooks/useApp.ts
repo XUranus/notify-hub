@@ -118,7 +118,10 @@ export function useApp() {
   }, [])
 
   // ── View State ──
-  const [currentView, setCurrentView] = useState<'connect' | 'dashboard'>('connect')
+  // 'boot' covers the startup window (config check + first message load) so
+  // the connect form never flashes for already-authenticated users and the
+  // dashboard only mounts once its data is ready.
+  const [currentView, setCurrentView] = useState<'boot' | 'connect' | 'dashboard'>('boot')
   const [viewMode, setViewMode] = useState<string>(() => localStorage.getItem('viewMode') || 'messages')
   const [offlineMode, setOfflineMode] = useState(false)
   const [clientUuid, setClientUuid] = useState<string>('')
@@ -352,7 +355,8 @@ export function useApp() {
     localStorage.setItem('serverUrl', url)
     localStorage.setItem('username', username)
     await invoke('reconnect')
-    setCurrentView('dashboard'); refreshMessages()
+    await refreshMessages()
+    setCurrentView('dashboard')
   }, [refreshMessages])
 
   // ── Status Polling + Tray Update ──
@@ -386,7 +390,7 @@ export function useApp() {
       try {
         const cfg = await invoke('get_config')
         if (cfg?.client?.uuid) setClientUuid(cfg.client.uuid)
-        if (cfg?.server?.jwt) { setCurrentView('dashboard'); refreshMessages(); return }
+        if (cfg?.server?.jwt) { await refreshMessages(); setCurrentView('dashboard'); return }
         if (cfg?.server?.url) { /* pre-fill connect form */ }
       } catch {}
       setCurrentView('connect')
