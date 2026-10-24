@@ -214,94 +214,103 @@ fn markdown_to_plain(input: &str) -> String {
 }
 
 /// Strip inline markdown formatting (bold, italic, code, links, etc.)
+///
+/// Every branch advances past an opening marker before looking for its closing one, so
+/// each one has to cope with the marker being the last character of the string. The
+/// previous version indexed `ci[idx]` unconditionally after that advance and panicked
+/// ("index out of bounds") on notification bodies ending in `[`, `*`, `**` or `***`.
 fn strip_md_formatting(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
     let mut result = String::with_capacity(s.len());
-    // Collect (byte_offset, char) pairs so we can safely slice the original string
-    let ci: Vec<(usize, char)> = s.char_indices().collect();
-    let len = ci.len();
-    let mut idx = 0; // index into ci
+    let mut idx = 0;
 
     while idx < len {
-        let (bo, ch) = ci[idx];
+        let ch = chars[idx];
 
         // Inline code: `code`
         if ch == '`' {
-            idx += 1;
-            let start = bo + ch.len_utf8();
-            while idx < len && ci[idx].1 != '`' { idx += 1; }
-            let end = if idx < len { ci[idx].0 } else { s.len() };
-            result.push_str(&s[start..end]);
-            if idx < len { idx += 1; } // skip closing `
+            let start = idx + 1;
+            let mut end = start;
+            while end < len && chars[end] != '`' { end += 1; }
+            result.extend(&chars[start..end]);
+            idx = if end < len { end + 1 } else { end };
             continue;
         }
 
         // Bold+italic: ***text*** or ___text___
-        if idx + 2 < len && ((ci[idx].1 == '*' && ci[idx+1].1 == '*' && ci[idx+2].1 == '*')
-            || (ci[idx].1 == '_' && ci[idx+1].1 == '_' && ci[idx+2].1 == '_')) {
-            let marker: String = ci[idx..idx+3].iter().map(|&(_, c)| c).collect();
-            idx += 3;
-            let start = ci[idx].0;
-            while idx + 2 < len {
-                let m: String = ci[idx..idx+3].iter().map(|&(_, c)| c).collect();
-                if m == marker { break; }
-                idx += 1;
+        if idx + 2 < len && ((ch == '*' && chars[idx+1] == '*' && chars[idx+2] == '*')
+            || (ch == '_' && chars[idx+1] == '_' && chars[idx+2] == '_')) {
+            let mut end = idx + 3;
+            while end + 2 < len
+                && !(chars[end] == ch && chars[end+1] == ch && chars[end+2] == ch) {
+                end += 1;
             }
-            let end = if idx < len { ci[idx].0 } else { s.len() };
-            result.push_str(&s[start..end]);
-            idx += 3; // skip closing marker
+            if end + 2 < len {
+                result.extend(&chars[idx+3..end]);
+                idx = end + 3;
+            } else {
+                // Unterminated marker: drop it and keep scanning the rest.
+                idx += 3;
+            }
             continue;
         }
 
         // Bold: **text** or __text__
-        if idx + 1 < len && ((ci[idx].1 == '*' && ci[idx+1].1 == '*')
-            || (ci[idx].1 == '_' && ci[idx+1].1 == '_')) {
-            let marker: String = ci[idx..idx+2].iter().map(|&(_, c)| c).collect();
-            idx += 2;
-            let start = ci[idx].0;
-            while idx + 1 < len {
-                let m: String = ci[idx..idx+2].iter().map(|&(_, c)| c).collect();
-                if m == marker { break; }
-                idx += 1;
+        if idx + 1 < len && ((ch == '*' && chars[idx+1] == '*')
+            || (ch == '_' && chars[idx+1] == '_')) {
+            let mut end = idx + 2;
+            while end + 1 < len && !(chars[end] == ch && chars[end+1] == ch) {
+                end += 1;
             }
-            let end = if idx < len { ci[idx].0 } else { s.len() };
-            result.push_str(&s[start..end]);
-            idx += 2;
+            if end + 1 < len {
+                result.extend(&chars[idx+2..end]);
+                idx = end + 2;
+            } else {
+                idx += 2;
+            }
             continue;
         }
 
         // Italic: *text* or _text_
-        if ch == '*' || (ch == '_' && idx > 0 && !ci[idx-1].1.is_alphanumeric()
-            && idx + 1 < len && ci[idx+1].1 != ' ') {
-            idx += 1;
-            let start = ci[idx].0;
-            while idx < len && ci[idx].1 != ch { idx += 1; }
-            let end = if idx < len { ci[idx].0 } else { s.len() };
-            result.push_str(&s[start..end]);
-            if idx < len { idx += 1; }
+        if ch == '*' || (ch == '_' && idx > 0 && !chars[idx-1].is_alphanumeric()
+            && idx + 1 < len && chars[idx+1] != ' ') {
+            let mut end = idx + 1;
+            while end < len && chars[end] != ch { end += 1; }
+            if end < len {
+                result.extend(&chars[idx+1..end]);
+                idx = end + 1;
+            } else {
+                idx += 1;
+            }
             continue;
         }
 
         // Link: [text](url) → text
         if ch == '[' {
-            idx += 1;
-            let start = ci[idx].0;
-            while idx < len && ci[idx].1 != ']' { idx += 1; }
-            let end = if idx < len { ci[idx].0 } else { s.len() };
-            result.push_str(&s[start..end]);
-            if idx < len { idx += 1; } // skip ]
-            if idx < len && ci[idx].1 == '(' {
+            let mut end = idx + 1;
+            while end < len && chars[end] != ']' { end += 1; }
+            if end < len {
+                result.extend(&chars[idx+1..end]);
+                idx = end + 1;
+                if idx < len && chars[idx] == '(' {
+                    idx += 1;
+                    while idx < len && chars[idx] != ')' { idx += 1; }
+                    if idx < len { idx += 1; }
+                }
+            } else {
+                // Unterminated link: keep the literal bracket.
+                result.push('[');
                 idx += 1;
-                while idx < len && ci[idx].1 != ')' { idx += 1; }
-                if idx < len { idx += 1; } // skip )
             }
             continue;
         }
 
         // Header marker: #
-        if ch == '#' && (idx == 0 || ci[idx-1].1 == '\n') {
+        if ch == '#' && (idx == 0 || chars[idx-1] == '\n') {
             idx += 1;
-            while idx < len && ci[idx].1 == '#' { idx += 1; }
-            if idx < len && ci[idx].1 == ' ' { idx += 1; }
+            while idx < len && chars[idx] == '#' { idx += 1; }
+            if idx < len && chars[idx] == ' ' { idx += 1; }
             continue;
         }
 
@@ -380,5 +389,57 @@ pub fn show_notification_with_icon(title: &str, body: &str, content_icon_path: O
 
     if let Err(e) = notif.show() {
         error!("[notify] Failed to show notification: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_md_formatting_does_not_panic_on_trailing_markers() {
+        // Regression: each of these used to index one past the end of the char vector
+        // ("index out of bounds") because the scanner advanced past the opening marker
+        // before looking for the closing one.
+        assert_eq!(strip_md_formatting("["), "[");
+        assert_eq!(strip_md_formatting("a["), "a[");
+        assert_eq!(strip_md_formatting("*"), "");
+        assert_eq!(strip_md_formatting("a*"), "a");
+        assert_eq!(strip_md_formatting("**"), "");
+        assert_eq!(strip_md_formatting("a**"), "a");
+        assert_eq!(strip_md_formatting("***"), "");
+        assert_eq!(strip_md_formatting("a***"), "a");
+        assert_eq!(strip_md_formatting("`"), "");
+    }
+
+    #[test]
+    fn strip_md_formatting_renders_inline_styles() {
+        assert_eq!(strip_md_formatting("**bold**"), "bold");
+        assert_eq!(strip_md_formatting("__bold__"), "bold");
+        assert_eq!(strip_md_formatting("*italic*"), "italic");
+        assert_eq!(strip_md_formatting("***both***"), "both");
+        assert_eq!(strip_md_formatting("___both___"), "both");
+        assert_eq!(strip_md_formatting("`code`"), "code");
+        assert_eq!(strip_md_formatting("[text](https://example.com)"), "text");
+        assert_eq!(
+            strip_md_formatting("**bold** and *italic* with `code`"),
+            "bold and italic with code"
+        );
+    }
+
+    #[test]
+    fn strip_md_formatting_handles_unterminated_markers() {
+        assert_eq!(strip_md_formatting("[abc"), "[abc");
+        assert_eq!(strip_md_formatting("**abc"), "abc");
+        assert_eq!(strip_md_formatting("*abc"), "abc");
+        assert_eq!(strip_md_formatting("`abc"), "abc");
+    }
+
+    #[test]
+    fn markdown_to_plain_handles_bodies_ending_in_markers() {
+        // The reported panic came through this path with a two-character body.
+        assert_eq!(markdown_to_plain("a["), "a[");
+        assert_eq!(markdown_to_plain("see ["), "see [");
+        assert_eq!(markdown_to_plain("**a**"), "a");
     }
 }
