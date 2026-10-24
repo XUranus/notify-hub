@@ -29,11 +29,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.style.TextOverflow
+import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.core.CorePlugin
 import io.noties.markwon.core.MarkwonTheme
+import io.noties.markwon.ext.latex.JLatexMathPlugin
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.html.HtmlPlugin
+import io.noties.markwon.inlineparser.MarkwonInlineParserPlugin
 
 /**
  * MarkdownText renders markdown using Markwon, with pipe tables handled by
@@ -67,7 +70,10 @@ fun MarkdownText(
     }
 
     // Full rendering mode: use Markwon for rich markdown
-    val blocks = remember(body) { splitMarkdownBlocks(body) }
+    // Markwon's LaTeX plugin only understands $$…$$; AI clients usually emit $…$, \(…\) or
+    // \[…\], so rewrite those first (outside code).
+    val normalized = remember(body) { normalizeLatexDelimiters(body) }
+    val blocks = remember(normalized) { splitMarkdownBlocks(normalized) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -102,15 +108,18 @@ private val RE_ORDERED = Regex("^\\s*\\d+\\.\\s+", RegexOption.MULTILINE)
 private val RE_IMAGE = Regex("!\\[.*?]\\(.*?\\)")
 private val RE_LINK = Regex("\\[([^]]+)]\\([^)]+\\)")
 private val RE_HR = Regex("^---+$", RegexOption.MULTILINE)
+private val RE_MATH_BLOCK = Regex("\\$\\$[\\s\\S]*?\\$\\$")
+private val RE_MATH_DOLLAR = Regex("""(?<!\\)\$(?!\$)([^\n$]+?)(?<!\\)\$(?!\$)""")
 
 /**
  * Strip markdown formatting for preview rendering.
  * Removes inline code backticks, bold/italic markers, and leading bullet markers.
  */
 private fun stripMarkdownForPreview(body: String): String {
-    return body
+    return normalizeLatexDelimiters(body)
         .replace(RE_CODE_BLOCK, "[code]")
         .replace(RE_INLINE_CODE, "$1")
+        .replace(RE_MATH_BLOCK, "[formula]")
         .replace(RE_BOLD, "$1")
         .replace(RE_ITALIC_STAR, "$1")
         .replace(RE_BOLD_UNDER, "$1")
@@ -125,6 +134,103 @@ private fun stripMarkdownForPreview(body: String): String {
         .trim()
 }
 
+// ── LaTeX / MathJax delimiter normalisation ────────────────────────────────
+private val RE_FENCE = Regex("^[ \\t]*(```|~~~)")
+private val RE_INLINE_CODE_SPAN = Regex("`[^`\\n]*`")
+private val RE_LATEX_BRACKET = Regex("""\\\[([\s\S]+?)\\\]""")
+private val RE_LATEX_PAREN = Regex("""\\\(([\s\S]+?)\\\)""")
+
+/**
+ * Rewrites the LaTeX delimiters used by MathJax into the `$$…$$` form understood by
+ * Markwon's LaTeX extension:
+ *
+ * - `\[…\]` becomes a standalone `$$` block (it is display math in MathJax)
+ * - `\(…\)` becomes inline `$$…$$`
+ * - `$…$` becomes inline `$$…$$`, but only when the content looks like a formula so
+ *   prices such as `$5 and $10` are not rewritten
+ *
+ * Fenced code blocks and inline code spans are left untouched.
+ */
+internal fun normalizeLatexDelimiters(markdown: String): String {
+    if (!markdown.contains('$') && !markdown.contains("\\(") && !markdown.contains("\\[")) {
+        return markdown
+    }
+
+    val lines = markdown.split('\n')
+    val result = StringBuilder(markdown.length + 32)
+    var text = StringBuilder()
+    var fence: String? = null
+
+    fun flushText() {
+        if (text.isEmpty()) return
+        result.append(transformLatex(text.toString()))
+        text = StringBuilder()
+    }
+
+    lines.forEachIndexed { index, line ->
+        val newline = if (index == lines.lastIndex) "" else "\n"
+        val openFence = fence
+        if (openFence == null) {
+            val fenceMatch = RE_FENCE.find(line)
+            if (fenceMatch != null) {
+                flushText()
+                fence = fenceMatch.groupValues[1]
+                result.append(line).append(newline)
+            } else {
+                text.append(line).append(newline)
+            }
+        } else {
+            result.append(line).append(newline)
+            if (line.trimStart().startsWith(openFence)) fence = null
+        }
+    }
+    flushText()
+    return result.toString()
+}
+
+private fun transformLatex(segment: String): String {
+    val codeSpans = RE_INLINE_CODE_SPAN.findAll(segment).toList()
+    if (codeSpans.isEmpty()) return transformLatexPart(segment)
+
+    val result = StringBuilder(segment.length + 32)
+    var last = 0
+    codeSpans.forEach { span ->
+        result.append(transformLatexPart(segment.substring(last, span.range.first)))
+        result.append(span.value)
+        last = span.range.last + 1
+    }
+    result.append(transformLatexPart(segment.substring(last)))
+    return result.toString()
+}
+
+private fun transformLatexPart(segment: String): String {
+    var text = segment
+    if (text.contains("\\[")) {
+        text = RE_LATEX_BRACKET.replace(text) { match ->
+            // \[…\] is display math, so emit a block even when written on one line.
+            "\n\$\$\n${match.groupValues[1].trim('\n')}\n\$\$\n"
+        }
+    }
+    if (text.contains("\\(")) {
+        text = RE_LATEX_PAREN.replace(text) { match -> "\$\$${match.groupValues[1]}\$\$" }
+    }
+    if (text.contains('$')) {
+        text = RE_MATH_DOLLAR.replace(text) { match ->
+            val content = match.groupValues[1]
+            if (looksLikeLatex(content)) "\$\$$content\$\$" else match.value
+        }
+    }
+    return text
+}
+
+/** Filters out plain numbers/prices so `$5 and $10` is not turned into math. */
+private fun looksLikeLatex(content: String): Boolean {
+    if (content.isEmpty()) return false
+    if (content.first().isWhitespace() || content.last().isWhitespace()) return false
+    if (content.all { it.isDigit() || it == '.' || it == ',' || it == '/' }) return false
+    return content.any { it.isLetter() || it in "\\^_{}=+-*<>|()[]" }
+}
+
 @Composable
 private fun MarkwonText(
     body: String,
@@ -133,17 +239,25 @@ private fun MarkwonText(
     val context = LocalContext.current
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
 
-    val markwon = remember(context) {
+    // Keyed on textColor too: JLatexMath bakes the colour into the drawables it renders.
+    val markwon = remember(context, textColor) {
         val density = context.resources.displayMetrics.density
         val fontScale = context.resources.configuration.fontScale
         // Markwon codeTextSize/codeBlockTextSize are in raw pixels.
         // Convert from sp (14sp) to px, respecting user font scale.
         val textSizePx = (14f * density * fontScale).toInt()
+        // Inline `$$…$$` support requires MarkwonInlineParserPlugin (installed below).
+        val latexConfig = JLatexMathPlugin.builder(textSizePx.toFloat()).apply {
+            inlinesEnabled(true)
+            theme().textColor(textColor)
+        }.build()
         Markwon.builder(context)
             .usePlugin(CorePlugin.create())
             .usePlugin(StrikethroughPlugin.create())
             .usePlugin(HtmlPlugin.create())
-            .usePlugin(object : io.noties.markwon.AbstractMarkwonPlugin() {
+            .usePlugin(MarkwonInlineParserPlugin.create())
+            .usePlugin(JLatexMathPlugin.create(latexConfig))
+            .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
                     // Heading multipliers all 1.0: notifications are short-form text,
                     // not documents — headings should not be visually larger than body.
@@ -174,7 +288,13 @@ private fun MarkwonText(
         },
         update = { textView ->
             textView.setTextColor(textColor)
-            textView.text = spanned ?: body
+            if (spanned != null) {
+                // setParsedMarkdown (not text = …) runs the plugins' before/afterSetText
+                // hooks, which LaTeX needs to schedule its async drawables.
+                markwon.setParsedMarkdown(textView, spanned)
+            } else {
+                textView.text = body
+            }
         },
         modifier = modifier
     )

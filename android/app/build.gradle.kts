@@ -134,6 +134,10 @@ dependencies {
     implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")
     implementation("io.noties.markwon:html:4.6.2")
+    // LaTeX formulas: ext-latex renders $$…$$ (jlatexmath); inline-parser enables the
+    // inline form. Other delimiters are normalised in MarkdownRenderer.
+    implementation("io.noties.markwon:ext-latex:4.6.2")
+    implementation("io.noties.markwon:inline-parser:4.6.2")
 
     // Tests
     testImplementation("junit:junit:4.13.2")
