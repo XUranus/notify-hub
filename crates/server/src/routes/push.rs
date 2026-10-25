@@ -4,7 +4,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::StreamExt;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
@@ -21,6 +21,9 @@ use crate::AppState;
 const BACKLOG_BATCH_LIMIT: i64 = 100;
 /// Bound on the drain loop, in case a client keeps failing to ack while new rows arrive.
 const BACKLOG_DRAIN_MAX_ROUNDS: u32 = 50;
+/// Upper bound on the per-connection dedupe set. Forgetting an old id can only cause a
+/// duplicate, which the client drops by push id, so this is safe to cap.
+const SEEN_CAP: usize = 8192;
 
 // ── PushState: in-memory broadcast channels for real-time delivery ──
 
@@ -271,6 +274,36 @@ async fn fetch_backlog_page(
 
     let next_rowid = batch.last().map(|r| r.rowid).unwrap_or(after_rowid);
     (batch, next_rowid)
+}
+
+/// Record [id] as already sent on this connection. Returns false when it was already seen.
+///
+/// The set is bounded: once it exceeds [SEEN_CAP] the oldest ids are forgotten, which at worst
+/// re-sends an already-delivered row. The client dedupes by push id, so that is harmless.
+fn remember_seen(seen: &mut HashSet<String>, order: &mut VecDeque<String>, id: &str) -> bool {
+    if !seen.insert(id.to_string()) {
+        return false;
+    }
+    order.push_back(id.to_string());
+    if order.len() > SEEN_CAP {
+        if let Some(old) = order.pop_front() {
+            seen.remove(&old);
+        }
+    }
+    true
+}
+
+/// The rows from [batch] not yet sent on this connection, as wire JSON.
+fn unseen_rows(
+    batch: &[PushMessageRow],
+    seen: &mut HashSet<String>,
+    order: &mut VecDeque<String>,
+) -> Vec<serde_json::Value> {
+    batch
+        .iter()
+        .filter(|r| remember_seen(seen, order, &r.id))
+        .map(|r| r.to_json())
+        .collect()
 }
 
 // ── register_client ──
@@ -714,6 +747,7 @@ async fn stream_messages(
 
     // Update last_seen_at for the client
     update_last_seen(&pool, &client_uuid, user_id, Some("sse")).await;
+    tracing::info!("[sse] Client connected: user_id={user_id} client_uuid={client_uuid}");
 
     // Subscribe before reading the backlog. A message inserted between the backlog query and
     // a later subscribe would reach nobody — the broadcast send fails silently with no
@@ -736,6 +770,7 @@ async fn stream_messages(
         // losing them. Paginating by rowid is what lets this loop terminate without that
         // marking side effect.
         let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_order: VecDeque<String> = VecDeque::new();
         let mut after_rowid: i64 = 0;
         let mut rounds = 0u32;
         loop {
@@ -747,10 +782,7 @@ async fn stream_messages(
             rounds += 1;
             let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-            let messages: Vec<serde_json::Value> = batch.iter().map(|r| {
-                seen.insert(r.id.clone());
-                r.to_json()
-            }).collect();
+            let messages = unseen_rows(&batch, &mut seen, &mut seen_order);
             let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
             yield Ok(Event::default().data(serde_json::to_string(&wrapper).unwrap_or_default()));
 
@@ -761,13 +793,12 @@ async fn stream_messages(
 
         // Real-time messages. `seen` filters out rows that were both broadcast live and
         // already included in the backlog above (they overlap by design now that we
-        // subscribe first). A Lagged error means a burst overflowed the 64-slot channel;
-        // those rows stay undelivered in the DB and are re-sent on the next reconnect.
+        // subscribe first).
         loop {
             match rx.recv().await {
                 Ok(msg) => {
                     if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                        if seen.contains(id) {
+                        if !remember_seen(&mut seen, &mut seen_order, id) {
                             continue;
                         }
                     }
@@ -775,7 +806,37 @@ async fn stream_messages(
                     let wrapper = serde_json::json!({"data": [msg]});
                     yield Ok(Event::default().data(serde_json::to_string(&wrapper).unwrap_or_default()));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    // A burst overflowed the 64-slot channel and those messages were dropped
+                    // from it, but they are still undelivered in the DB. Re-read them now:
+                    // waiting for the next reconnect would leave the client silently missing
+                    // messages for as long as the connection stays up. Rows already sent on
+                    // this connection are filtered by `seen`.
+                    tracing::warn!(
+                        "[sse] Broadcast lagged by {skipped} for {client_uuid}; resyncing backlog"
+                    );
+                    let mut resync_rounds = 0u32;
+                    loop {
+                        let (batch, next_rowid) =
+                            fetch_backlog_page(&pool, user_id, &client_uuid, after_rowid).await;
+                        if batch.is_empty() {
+                            break;
+                        }
+                        after_rowid = next_rowid;
+                        resync_rounds += 1;
+                        let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
+                        let messages = unseen_rows(&batch, &mut seen, &mut seen_order);
+                        if !messages.is_empty() {
+                            let wrapper =
+                                serde_json::json!({"data": messages, "hasMore": has_more});
+                            yield Ok(Event::default()
+                                .data(serde_json::to_string(&wrapper).unwrap_or_default()));
+                        }
+                        if !has_more || resync_rounds >= BACKLOG_DRAIN_MAX_ROUNDS {
+                            break;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -839,6 +900,7 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
     // on its next reconnect instead of losing them. Paginating by rowid lets this terminate
     // without the marking side effect.
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_order: VecDeque<String> = VecDeque::new();
     let mut after_rowid: i64 = 0;
     let mut rounds = 0u32;
     loop {
@@ -851,13 +913,7 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
         rounds += 1;
         let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-        let messages: Vec<serde_json::Value> = batch
-            .iter()
-            .map(|r| {
-                seen.insert(r.id.clone());
-                r.to_json()
-            })
-            .collect();
+        let messages = unseen_rows(&batch, &mut seen, &mut seen_order);
         let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
         if socket
             .send(Message::Text(
@@ -884,7 +940,7 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
                         // in the backlog above (they overlap by design now that we subscribe
                         // first).
                         if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
-                            if seen.contains(id) {
+                            if !remember_seen(&mut seen, &mut seen_order, id) {
                                 continue;
                             }
                         }
@@ -896,7 +952,48 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
                             return;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Same resync as SSE: the overflowed messages were dropped from the
+                        // channel but are still undelivered in the DB, so read them back
+                        // instead of waiting for a reconnect that may never come.
+                        tracing::warn!(
+                            "[ws] Broadcast lagged by {skipped} for {client_uuid}; resyncing backlog"
+                        );
+                        let mut resync_rounds = 0u32;
+                        loop {
+                            let (batch, next_rowid) =
+                                fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid)
+                                    .await;
+                            if batch.is_empty() {
+                                break;
+                            }
+                            after_rowid = next_rowid;
+                            resync_rounds += 1;
+                            let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
+                            let messages = unseen_rows(&batch, &mut seen, &mut seen_order);
+                            if !messages.is_empty() {
+                                let wrapper =
+                                    serde_json::json!({"data": messages, "hasMore": has_more});
+                                if socket
+                                    .send(Message::Text(
+                                        serde_json::to_string(&wrapper)
+                                            .unwrap_or_default()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    tracing::info!(
+                                        "[ws] Client disconnected (user_id={user_id})"
+                                    );
+                                    return;
+                                }
+                            }
+                            if !has_more || resync_rounds >= BACKLOG_DRAIN_MAX_ROUNDS {
+                                break;
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1095,4 +1192,31 @@ fn push_clients_to_json(
         })
         .collect();
     serde_json::json!(clients)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remember_seen_rejects_repeats() {
+        let mut seen = HashSet::new();
+        let mut order = VecDeque::new();
+        assert!(remember_seen(&mut seen, &mut order, "a"));
+        assert!(!remember_seen(&mut seen, &mut order, "a"));
+        assert!(remember_seen(&mut seen, &mut order, "b"));
+    }
+
+    #[test]
+    fn remember_seen_forgets_the_oldest_id_past_the_cap() {
+        let mut seen = HashSet::new();
+        let mut order = VecDeque::new();
+        for i in 0..=SEEN_CAP {
+            assert!(remember_seen(&mut seen, &mut order, &format!("id-{i}")));
+        }
+        assert_eq!(seen.len(), SEEN_CAP);
+        // The first id was evicted, so it is sendable again (a harmless duplicate).
+        assert!(remember_seen(&mut seen, &mut order, "id-0"));
+        assert!(!remember_seen(&mut seen, &mut order, &format!("id-{}", SEEN_CAP)));
+    }
 }

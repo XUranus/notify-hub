@@ -191,3 +191,26 @@ Confirmed by isolated repro on the real display (fresh `HOME`, current binary): 
 **Affected:** Desktop client on Linux with webkit2gtk 2.54.1 (XWayland + KWin 6.8, Arch upgrade of 2026-10-16). macOS/Windows use WebView2/WKWebView and are unaffected.
 
 **Status:** Fixed in working tree (tauri.conf.json `transparent: false`), verified on the real display — full window paints again.
+
+## SSE delivery stalls behind nginx proxy buffering (post-v0.6.2)
+
+**Symptom:** With the Android client in the foreground and in SSE mode, messages sometimes did not arrive for minutes. Switching the connection mode to WebSocket immediately pulled a large backlog — the messages had been sent long before but only reached the client on reconnect.
+
+**Root Cause:** Three problems stacked:
+
+1. **nginx buffered the SSE stream.** The generic `location /api/` left `proxy_buffering` on, so nginx held SSE data frames *and* the 30s keepalives in its proxy buffer until the buffer filled or the client gave up. Measured directly: a 841KB backlog page arrived instantly from the backend, while the same 593KB page through nginx arrived only when `curl --max-time` expired at 29s. WebSocket was unaffected because it uses the Upgrade path.
+2. **The client then timed out and reconnected.** OkHttp SSE has `readTimeout = 90s`; with keepalives stuck in the buffer the connection died roughly every 90s (visible as repeated `[sse] Client connected` with no disconnect in between), and only the reconnect backlog drain delivered anything.
+3. **The server dropped overflow with no recovery.** Each client's broadcast channel holds 64 messages. A burst larger than that produced `RecvError::Lagged`, whose events were silently skipped; nothing re-read them until a reconnect. A 500×8KB burst left 411 messages undelivered with the connection still open.
+
+A fourth, environmental cause was found on the shared VPS: the compose alias `backend` resolved to **two** containers on the deployment network (`notifyhub-server` and another stack's `ibkr-dash-backend-1`, which declares the service name `backend`). nginx round-robined onto the wrong IP, refused connections intermittently, and kept a stale address when the backend container was recreated.
+
+**Fix:**
+1. Dedicated `location /api/user/push/stream` with `proxy_buffering off`, `proxy_cache off` and 86400s read/send timeouts.
+2. `resolver 127.0.0.11 valid=10s` plus a unique upstream name (`notifyhub-server:9527`) for every proxy target, so container recreation is picked up without restarting nginx and the shared alias cannot collide.
+3. SSE and WS now handle `Lagged` by re-reading undelivered rows by rowid and sending only unseen ids (bounded 8192-entry dedupe set, safe to forget because the client dedupes by push id). Lag now logs `Broadcast lagged by N ... resyncing backlog` instead of silently losing events.
+
+**Verification:** 300×100B over SSE: first notification 0.5s after the send, 300/300 acked, backlog 0, connection stable for 5+ minutes with zero reconnects and zero nginx upstream failures. The 500×8KB stress case no longer requires a reconnect; it still drains slowly (~16KB/s on the test phone's international link), and because a page is written as one large frame, OkHttp's 30s ping can fail while the server is busy writing — identical on SSE and WS, so it is a link/frame-size limit, not a transport bug.
+
+**Affected:** Server + nginx deployment. Client code unchanged.
+
+**Status:** Fixed in working tree; server resync deployed and verified against the shared VPS.
