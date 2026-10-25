@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS push_clients (
     arch TEXT,
     desktop TEXT,
     app_version TEXT,
+    device_type TEXT,
     connection_mode TEXT,
     fcm_token TEXT,
     last_seen_at INTEGER,

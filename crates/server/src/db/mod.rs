@@ -51,10 +51,11 @@ pub async fn init(config: &Config) -> anyhow::Result<SqlitePool> {
 async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     // Add preset column to topics table if it doesn't exist
     let has_preset_column: bool = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM pragma_table_info('topics') WHERE name = 'preset'"
+        "SELECT COUNT(*) FROM pragma_table_info('topics') WHERE name = 'preset'",
     )
     .fetch_one(pool)
-    .await? > 0;
+    .await?
+        > 0;
 
     if !has_preset_column {
         tracing::info!("[db] Adding preset column to topics table...");
@@ -65,10 +66,11 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
 
     // Add description column to topics table if it doesn't exist
     let has_description_column: bool = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM pragma_table_info('topics') WHERE name = 'description'"
+        "SELECT COUNT(*) FROM pragma_table_info('topics') WHERE name = 'description'",
     )
     .fetch_one(pool)
-    .await? > 0;
+    .await?
+        > 0;
 
     if !has_description_column {
         tracing::info!("[db] Adding description column to topics table...");
@@ -81,10 +83,11 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     // a message moves to 'sending'; the worker reclaims rows stuck in 'sending' (crashed
     // mid-send) by resetting those whose claim is older than a threshold.
     let has_claimed_at_column: bool = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'claimed_at'"
+        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'claimed_at'",
     )
     .fetch_one(pool)
-    .await? > 0;
+    .await?
+        > 0;
 
     if !has_claimed_at_column {
         tracing::info!("[db] Adding claimed_at column to messages table...");
@@ -98,10 +101,11 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     // ever added it: only databases that inherited the column from elsewhere could insert or
     // claim messages at all. Fresh installs failed every send with "no such column: level".
     let has_level_column: bool = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'level'"
+        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'level'",
     )
     .fetch_one(pool)
-    .await? > 0;
+    .await?
+        > 0;
 
     if !has_level_column {
         tracing::info!("[db] Adding level column to messages table...");
@@ -121,7 +125,9 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     .await? > 0;
 
     if !has_push_uniqueness {
-        tracing::info!("[db] Enforcing one push_messages row per (source_message_id, client_uuid)...");
+        tracing::info!(
+            "[db] Enforcing one push_messages row per (source_message_id, client_uuid)..."
+        );
         sqlx::raw_sql(
             r#"
             DELETE FROM push_messages
@@ -139,6 +145,23 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
         )
         .execute(pool)
         .await?;
+    }
+
+    // Add device_type to push_clients if it doesn't exist. Android clients report whether the
+    // install is a phone or a tablet; rows created before this column existed stay NULL and
+    // are treated as unknown until that install registers again.
+    let has_device_type_column: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('push_clients') WHERE name = 'device_type'",
+    )
+    .fetch_one(pool)
+    .await?
+        > 0;
+
+    if !has_device_type_column {
+        tracing::info!("[db] Adding device_type column to push_clients table...");
+        sqlx::raw_sql("ALTER TABLE push_clients ADD COLUMN device_type TEXT")
+            .execute(pool)
+            .await?;
     }
 
     Ok(())

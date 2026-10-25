@@ -16,6 +16,17 @@ import java.util.UUID
  */
 object DeviceId {
 
+    /**
+     * Form factor reported to the server. 600dp is the canonical Android tablet breakpoint.
+     * `smallestScreenWidthDp` is 0 in a few contexts, so fall back to the smaller axis.
+     */
+    fun formFactor(context: Context): String {
+        val config = context.resources.configuration
+        val smallest = config.smallestScreenWidthDp.takeIf { it > 0 }
+            ?: minOf(config.screenWidthDp, config.screenHeightDp)
+        return if (smallest >= 600) "tablet" else "phone"
+    }
+
     @SuppressLint("HardwareIds")
     fun generate(context: Context): String {
         val parts = mutableListOf<String>()

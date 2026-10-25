@@ -70,6 +70,7 @@ export default function PushClients() {
                 <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap min-w-[280px]">{t('push.colUuid')}</th>
                 <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground">{t('push.colName')}</th>
                 <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground">{t('push.colOs')}</th>
+                <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground">{t('push.colType')}</th>
                 <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground">{t('push.colArch')}</th>
                 <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground">{t('push.colDesktop')}</th>
                 <th className="text-left px-4 py-2 text-xs font-medium text-muted-foreground">{t('push.colVersion')}</th>
@@ -87,6 +88,7 @@ export default function PushClients() {
                     <td className="px-4 py-2"><Skeleton className="h-4 w-64" /></td>
                     <td className="px-4 py-2"><Skeleton className="h-4 w-20" /></td>
                     <td className="px-4 py-2"><Skeleton className="h-4 w-16" /></td>
+                    <td className="px-4 py-2"><Skeleton className="h-4 w-12" /></td>
                     <td className="px-4 py-2"><Skeleton className="h-4 w-12" /></td>
                     <td className="px-4 py-2"><Skeleton className="h-4 w-16" /></td>
                     <td className="px-4 py-2"><Skeleton className="h-4 w-14" /></td>
@@ -111,6 +113,12 @@ export default function PushClients() {
                             <Icon className="h-3.5 w-3.5 text-muted-foreground" />
                             {osLabels[client.os] || client.os}
                           </div>
+                        </td>
+                        <td className="px-4 py-1.5 text-xs text-muted-foreground">
+                          {client.deviceType === 'phone' ? t('push.devicePhone')
+                            : client.deviceType === 'tablet' ? t('push.deviceTablet')
+                            : client.deviceType === 'desktop' ? t('push.deviceDesktop')
+                            : t('push.deviceUnknown')}
                         </td>
                         <td className="px-4 py-1.5 text-xs text-muted-foreground">{client.arch || '—'}</td>
                         <td className="px-4 py-1.5 text-xs text-muted-foreground">{client.desktop || '—'}</td>

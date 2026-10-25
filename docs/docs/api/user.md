@@ -302,6 +302,7 @@ Register or update a push client device.
 | `arch`      | `string` | No       | CPU architecture.              |
 | `desktop`   | `string` | No       | Desktop environment.           |
 | `appVersion`| `string` | No       | App version.                   |
+| `deviceType`| `string` | No       | `phone` or `tablet` on Android. Non-Android clients are recorded as `desktop`. |
 | `fcmToken`  | `string` | No       | Firebase Cloud Messaging token.|
 
 ### Update Push Client

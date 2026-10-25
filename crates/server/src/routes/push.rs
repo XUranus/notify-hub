@@ -275,6 +275,17 @@ async fn fetch_backlog_page(
 
 // ── register_client ──
 
+/// Accept only the form factors clients are allowed to report; anything else is ignored so a
+/// typo cannot become a new device type everyone has to handle.
+fn normalize_device_type(reported: Option<&str>) -> Option<&'static str> {
+    match reported.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("phone") => Some("phone"),
+        Some(t) if t.eq_ignore_ascii_case("tablet") => Some("tablet"),
+        Some(t) if t.eq_ignore_ascii_case("desktop") => Some("desktop"),
+        _ => None,
+    }
+}
+
 async fn register_client(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -316,6 +327,12 @@ async fn register_client(
         .as_deref()
         .filter(|os| !os.is_empty())
         .unwrap_or("unknown");
+    // Android clients report phone/tablet explicitly. For other clients the form factor is
+    // known from the OS itself; an Android client that does not report one stays unknown
+    // instead of being guessed from the model name.
+    let device_type = normalize_device_type(req.device_type.as_deref()).or_else(|| {
+        (!device_os.eq_ignore_ascii_case("android") && device_os != "unknown").then_some("desktop")
+    });
 
     // A uuid identifies a device; registration must never re-home a device that already
     // belongs to someone else (the uuid can leak via QR pairing, logs or backups). The
@@ -350,8 +367,8 @@ async fn register_client(
 
     // Atomic upsert: insert or update on uuid conflict (owner-guarded as defense in depth)
     let result = sqlx::query(
-        r#"INSERT INTO push_clients (id, user_id, uuid, name, os, arch, desktop, app_version, fcm_token, last_seen_at, registered_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        r#"INSERT INTO push_clients (id, user_id, uuid, name, os, arch, desktop, app_version, device_type, fcm_token, last_seen_at, registered_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(uuid) DO UPDATE SET
                user_id = excluded.user_id,
                name = COALESCE(excluded.name, name),
@@ -359,6 +376,7 @@ async fn register_client(
                arch = COALESCE(excluded.arch, arch),
                desktop = COALESCE(excluded.desktop, desktop),
                app_version = COALESCE(excluded.app_version, app_version),
+               device_type = COALESCE(excluded.device_type, device_type),
                -- Three states: NULL keeps the stored token (re-register without FCM info,
                -- e.g. a desktop client or a JWT re-login), an empty string clears it (the
                -- client's "FCM disabled" toggle — the only way it can stop server pushes),
@@ -376,6 +394,7 @@ async fn register_client(
     .bind(&req.arch)
     .bind(&req.desktop)
     .bind(&req.app_version)
+    .bind(device_type)
     .bind(fcm_token)
     .bind(now)
     .bind(now)
@@ -470,11 +489,13 @@ async fn update_client(
         tx.commit().await?;
     }
 
-    if req.desktop.is_some() || req.app_version.is_some() {
-        sqlx::query("UPDATE push_clients SET desktop = COALESCE(?, desktop), app_version = COALESCE(?, app_version) WHERE uuid = ?")
+    if req.desktop.is_some() || req.app_version.is_some() || req.device_type.is_some() {
+        sqlx::query("UPDATE push_clients SET desktop = COALESCE(?, desktop), app_version = COALESCE(?, app_version), device_type = COALESCE(?, device_type) WHERE uuid = ? AND user_id = ?")
             .bind(&req.desktop)
             .bind(&req.app_version)
+            .bind(normalize_device_type(req.device_type.as_deref()))
             .bind(&uuid)
+            .bind(user_id)
             .execute(&state.pool)
             .await?;
     }
@@ -925,9 +946,9 @@ async fn user_list_push_clients(
         .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
 
-    let rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, i64, i64)> =
+    let rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64)> =
         sqlx::query_as(
-            "SELECT id, uuid, user_id, name, os, arch, desktop, app_version, connection_mode, last_seen_at, registered_at \
+            "SELECT id, uuid, user_id, name, os, arch, desktop, app_version, device_type, connection_mode, last_seen_at, registered_at \
              FROM push_clients WHERE user_id = ? ORDER BY last_seen_at DESC"
         )
         .bind(user_id)
@@ -991,9 +1012,9 @@ async fn user_delete_push_client(
 async fn list_push_clients_inner(
     state: &AppState,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    let rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, i64, i64)> =
+    let rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64)> =
         sqlx::query_as(
-            "SELECT id, uuid, user_id, name, os, arch, desktop, app_version, connection_mode, last_seen_at, registered_at \
+            "SELECT id, uuid, user_id, name, os, arch, desktop, app_version, device_type, connection_mode, last_seen_at, registered_at \
              FROM push_clients ORDER BY last_seen_at DESC"
         )
         .fetch_all(&state.pool)
@@ -1040,6 +1061,7 @@ fn push_clients_to_json(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
         i64,
         i64,
     )>,
@@ -1047,6 +1069,15 @@ fn push_clients_to_json(
     let clients: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            // Rows from before device_type existed, or from Android builds that predate the
+            // form-factor report, are still classified by OS rather than left blank.
+            let device_type = r.8.unwrap_or_else(|| {
+                if r.4.eq_ignore_ascii_case("android") {
+                    "unknown".to_string()
+                } else {
+                    "desktop".to_string()
+                }
+            });
             serde_json::json!({
                 "id": r.0,
                 "uuid": r.1,
@@ -1056,9 +1087,10 @@ fn push_clients_to_json(
                 "arch": r.5,
                 "desktop": r.6,
                 "appVersion": r.7,
-                "connectionMode": r.8,
-                "lastSeenAt": r.9,
-                "registeredAt": r.10,
+                "deviceType": device_type,
+                "connectionMode": r.9,
+                "lastSeenAt": r.10,
+                "registeredAt": r.11,
             })
         })
         .collect();

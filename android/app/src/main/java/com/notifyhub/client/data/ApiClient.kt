@@ -89,8 +89,8 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         }
     }
 
-    fun register(uuid: String, name: String, fcmToken: String? = null, clearFcmToken: Boolean = false): Boolean =
-        registerDetailed(uuid, name, fcmToken, clearFcmToken) == RegisterResult.OK
+    fun register(uuid: String, name: String, fcmToken: String? = null, clearFcmToken: Boolean = false, deviceType: String? = null): Boolean =
+        registerDetailed(uuid, name, fcmToken, clearFcmToken, deviceType) == RegisterResult.OK
 
     /**
      * Register and report why it failed.
@@ -104,6 +104,7 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         name: String,
         fcmToken: String? = null,
         clearFcmToken: Boolean = false,
+        deviceType: String? = null,
     ): RegisterResult {
         val arch = (System.getProperty("os.arch") as? String) ?: "arm64"
         val payload = mutableMapOf<String, Any>(
@@ -116,6 +117,9 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
             // Android tree alone, with nothing keeping them in step with versionName.
             "appVersion" to com.notifyhub.client.BuildConfig.VERSION_NAME
         )
+        if (deviceType != null) {
+            payload["deviceType"] = deviceType
+        }
         if (!fcmToken.isNullOrBlank()) {
             payload["fcmToken"] = fcmToken
         } else if (clearFcmToken) {

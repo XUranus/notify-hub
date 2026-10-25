@@ -6,6 +6,7 @@ import com.notifyhub.client.data.ApiClient
 import com.notifyhub.client.data.AppLogger
 import com.notifyhub.client.data.ClientConfig
 import com.notifyhub.client.data.ConfigStore
+import com.notifyhub.client.data.DeviceId
 import com.notifyhub.client.data.I18n
 
 /**
@@ -29,11 +30,12 @@ object ConnectHelper {
         clientName: String,
     ): Pair<String, Boolean> {
         var uuid = clientUuid
-        var result = api.registerDetailed(uuid, clientName)
+        val deviceType = DeviceId.formFactor(context)
+        var result = api.registerDetailed(uuid, clientName, deviceType = deviceType)
         if (result == ApiClient.RegisterResult.FORBIDDEN) {
             AppLogger.w(TAG, "Uuid belongs to another account, rotating and retrying")
             uuid = ConfigStore.rotateClientUuid(context)
-            result = api.registerDetailed(uuid, clientName)
+            result = api.registerDetailed(uuid, clientName, deviceType = deviceType)
         }
         return uuid to (result == ApiClient.RegisterResult.OK)
     }

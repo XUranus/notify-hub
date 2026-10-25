@@ -10,6 +10,7 @@ export interface PushClient {
   arch: string | null
   desktop: string | null
   appVersion: string | null
+  deviceType: 'phone' | 'tablet' | 'desktop' | 'unknown' | null
   connectionMode: string | null  // 'sse' | 'ws' | 'poll' | null
   lastSeenAt: string | null
   registeredAt: string

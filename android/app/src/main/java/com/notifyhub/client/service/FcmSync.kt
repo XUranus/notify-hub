@@ -7,6 +7,7 @@ import com.notifyhub.client.data.ApiClient.RegisterResult
 import com.notifyhub.client.data.AppLogger
 import com.notifyhub.client.data.ClientConfig
 import com.notifyhub.client.data.ConfigStore
+import com.notifyhub.client.data.DeviceId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,11 +64,12 @@ object FcmSync {
         config: ClientConfig,
         fcmToken: String? = null,
         clearFcmToken: Boolean = false,
+        deviceType: String? = null,
     ): RegisterResult {
         var last = RegisterResult.FAILED
         repeat(ATTEMPTS) { attempt ->
             if (attempt > 0) delay(RETRY_DELAY_MS)
-            last = api.registerDetailed(config.clientUuid, config.clientName, fcmToken, clearFcmToken)
+            last = api.registerDetailed(config.clientUuid, config.clientName, fcmToken, clearFcmToken, deviceType)
             // FORBIDDEN and UNAUTHORIZED are answers, not transient failures: retrying the same
             // uuid/token cannot change them.
             if (last == RegisterResult.OK || last == RegisterResult.FORBIDDEN || last == RegisterResult.UNAUTHORIZED) {
@@ -104,7 +106,7 @@ object FcmSync {
                 AppLogger.w(TAG, "No FCM token available, leaving server token unchanged")
                 return RegisterResult.FAILED
             }
-            return registerWithRetry(api, config, fcmToken = token)
+            return registerWithRetry(api, config, fcmToken = token, deviceType = DeviceId.formFactor(context))
         }
 
         // Delete the local token too when this is the settings toggle, so FCM stops waking the
@@ -117,7 +119,7 @@ object FcmSync {
                 AppLogger.w(TAG, "FCM local token delete failed (continuing with server clear): ${e.message}")
             }
         }
-        return registerWithRetry(api, config, clearFcmToken = true)
+        return registerWithRetry(api, config, clearFcmToken = true, deviceType = DeviceId.formFactor(context))
     }
 
     /**
@@ -206,11 +208,11 @@ object FcmSync {
                 suspend fun upload(cfg: ClientConfig): RegisterResult {
                     val api = ApiClient(cfg.serverUrl, cfg.jwtToken)
                     return if (enabled) {
-                        registerWithRetry(api, cfg, fcmToken = token)
+                        registerWithRetry(api, cfg, fcmToken = token, deviceType = DeviceId.formFactor(appContext))
                     } else {
                         // The old flow uploaded rotations unconditionally, silently turning FCM
                         // back on server-side for a user who had disabled it.
-                        registerWithRetry(api, cfg, clearFcmToken = true)
+                        registerWithRetry(api, cfg, clearFcmToken = true, deviceType = DeviceId.formFactor(appContext))
                     }
                 }
 
@@ -255,7 +257,7 @@ object FcmSync {
                     val api = ApiClient(config.serverUrl, config.jwtToken)
                     if (!api.deleteClient(config.clientUuid)) {
                         // Best effort: at least detach the token from the account.
-                        registerWithRetry(api, config, clearFcmToken = true)
+                        registerWithRetry(api, config, clearFcmToken = true, deviceType = DeviceId.formFactor(appContext))
                     }
                 }
                 AppLogger.i(TAG, "FCM detached on logout")

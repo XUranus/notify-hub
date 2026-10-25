@@ -239,6 +239,8 @@ pub struct RegisterPushClientRequest {
     pub desktop: Option<String>,
     #[serde(rename = "appVersion")]
     pub app_version: Option<String>,
+    /// Form factor reported by mobile clients: `phone` or `tablet`.
+    pub device_type: Option<String>,
     pub fcm_token: Option<String>,
 }
 
@@ -251,6 +253,7 @@ pub struct UpdatePushClientRequest {
     pub desktop: Option<String>,
     #[serde(rename = "appVersion")]
     pub app_version: Option<String>,
+    pub device_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
