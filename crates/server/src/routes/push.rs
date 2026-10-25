@@ -3,6 +3,7 @@ use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::StreamExt;
+use futures_util::FutureExt;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -24,6 +25,10 @@ const BACKLOG_DRAIN_MAX_ROUNDS: u32 = 50;
 /// Upper bound on the per-connection dedupe set. Forgetting an old id can only cause a
 /// duplicate, which the client drops by push id, so this is safe to cap.
 const SEEN_CAP: usize = 8192;
+/// Upper bound on one websocket backlog payload, in serialized bytes. A whole page (up to
+/// 100 rows of arbitrary size) can take long enough to flush on a slow link that the client's
+/// ping goes unanswered; splitting it keeps control frames serviceable between chunks.
+const WS_BACKLOG_CHUNK_BYTES: usize = 64 * 1024;
 
 // ── PushState: in-memory broadcast channels for real-time delivery ──
 
@@ -304,6 +309,86 @@ fn unseen_rows(
         .filter(|r| remember_seen(seen, order, &r.id))
         .map(|r| r.to_json())
         .collect()
+}
+
+/// Answer control frames that are already queued on the socket, without waiting for one.
+///
+/// While the backlog drain is sending it never awaits `socket.next()`, so an incoming ping
+/// would sit unread until the whole drain finished. The client pings on a timer and drops the
+/// connection when no pong comes back, which redelivers the same unacked backlog forever.
+/// Returns false when the peer is gone.
+async fn service_control_frames(socket: &mut WebSocket, user_id: i64) -> bool {
+    loop {
+        match socket.next().now_or_never() {
+            None => return true,
+            Some(None) => return false,
+            Some(Some(Ok(Message::Ping(data)))) => {
+                if socket.send(Message::Pong(data)).await.is_err() {
+                    tracing::info!("[ws] Client disconnected (user_id={user_id})");
+                    return false;
+                }
+            }
+            Some(Some(Ok(Message::Close(_)))) => {
+                tracing::info!("[ws] Client closed (user_id={user_id})");
+                return false;
+            }
+            Some(Some(Err(_))) => {
+                tracing::info!("[ws] Client error (user_id={user_id})");
+                return false;
+            }
+            Some(Some(Ok(_))) => {}
+        }
+    }
+}
+
+/// Send one backlog page to a websocket, split into [WS_BACKLOG_CHUNK_BYTES] chunks.
+///
+/// Servicing control frames between chunks is what keeps a slow client's ping alive during a
+/// long drain. Returns false when the peer is gone.
+async fn send_backlog_page(
+    socket: &mut WebSocket,
+    messages: &[serde_json::Value],
+    has_more: bool,
+    user_id: i64,
+) -> bool {
+    let mut sent = 0;
+    loop {
+        if !service_control_frames(socket, user_id).await {
+            return false;
+        }
+
+        let start = sent;
+        let mut bytes = 0usize;
+        while sent < messages.len() {
+            let len = serde_json::to_string(&messages[sent])
+                .map(|s| s.len())
+                .unwrap_or(0);
+            if sent > start && bytes.saturating_add(len) > WS_BACKLOG_CHUNK_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(len);
+            sent += 1;
+        }
+
+        let wrapper = serde_json::json!({
+            "data": &messages[start..sent],
+            "hasMore": has_more || sent < messages.len(),
+        });
+        if socket
+            .send(Message::Text(
+                serde_json::to_string(&wrapper).unwrap_or_default().into(),
+            ))
+            .await
+            .is_err()
+        {
+            tracing::info!("[ws] Client disconnected (user_id={user_id})");
+            return false;
+        }
+
+        if sent >= messages.len() {
+            return true;
+        }
+    }
 }
 
 // ── register_client ──
@@ -914,15 +999,7 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
         let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
         let messages = unseen_rows(&batch, &mut seen, &mut seen_order);
-        let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
-        if socket
-            .send(Message::Text(
-                serde_json::to_string(&wrapper).unwrap_or_default().into(),
-            ))
-            .await
-            .is_err()
-        {
-            tracing::info!("[ws] Client disconnected (user_id={user_id})");
+        if !send_backlog_page(&mut socket, &messages, has_more, user_id).await {
             return;
         }
 
@@ -971,23 +1048,11 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
                             resync_rounds += 1;
                             let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
                             let messages = unseen_rows(&batch, &mut seen, &mut seen_order);
-                            if !messages.is_empty() {
-                                let wrapper =
-                                    serde_json::json!({"data": messages, "hasMore": has_more});
-                                if socket
-                                    .send(Message::Text(
-                                        serde_json::to_string(&wrapper)
-                                            .unwrap_or_default()
-                                            .into(),
-                                    ))
+                            if !messages.is_empty()
+                                && !send_backlog_page(&mut socket, &messages, has_more, user_id)
                                     .await
-                                    .is_err()
-                                {
-                                    tracing::info!(
-                                        "[ws] Client disconnected (user_id={user_id})"
-                                    );
-                                    return;
-                                }
+                            {
+                                return;
                             }
                             if !has_more || resync_rounds >= BACKLOG_DRAIN_MAX_ROUNDS {
                                 break;

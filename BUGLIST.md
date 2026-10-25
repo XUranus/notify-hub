@@ -211,6 +211,29 @@ A fourth, environmental cause was found on the shared VPS: the compose alias `ba
 
 **Verification:** 300×100B over SSE: first notification 0.5s after the send, 300/300 acked, backlog 0, connection stable for 5+ minutes with zero reconnects and zero nginx upstream failures. The 500×8KB stress case no longer requires a reconnect; it still drains slowly (~16KB/s on the test phone's international link), and because a page is written as one large frame, OkHttp's 30s ping can fail while the server is busy writing — identical on SSE and WS, so it is a link/frame-size limit, not a transport bug.
 
+**Follow-up:** The WebSocket side *was* a transport bug on top of this limit — the drain never read the socket at all, so it could not answer a ping no matter how fast the link was. See "WS backlog drain ignores client pings" below; SSE remains unchanged.
+
 **Affected:** Server + nginx deployment. Client code unchanged.
 
 **Status:** Fixed in working tree; server resync deployed and verified against the shared VPS.
+
+## WS backlog drain ignores client pings, redelivering the same page forever (post-v0.6.2)
+
+**Symptom:** One Android phone kept receiving the same `WSBIG-1792919291-*` test messages in batches of 100, roughly once a minute. The server log showed `[ws] Client connected` every ~60s, and that client's undelivered count only fell from 253 to 153 across several reconnects. The Android tablet on SSE had received all 500, so the messages themselves and the backlog query were fine.
+
+**Root Cause:** `handle_ws` drained the undelivered backlog in pages of `BACKLOG_BATCH_LIMIT` (100) rows and wrote each page as one WebSocket frame. While `socket.send(...).await` was waiting on the slow link, the handler never called `socket.next()`, so the client's OkHttp ping (sent every 30s, failing after roughly 60s without a pong) sat unread. The client dropped the connection, and every row not yet acked still had `delivered = 0`, so the next reconnect re-fetched the same rows at the head of the drain. With 8KB bodies one page is ~800KB, which is why the loop could never get past the first page on that link — and why the undelivered count crept down instead of draining.
+
+**Fix:** `crates/server/src/routes/push.rs`
+1. `send_backlog_page()` splits each DB page into chunks bounded by `WS_BACKLOG_CHUNK_BYTES` (64KB serialized) instead of writing it as one frame.
+2. `service_control_frames()` polls `socket.next().now_or_never()` between chunks, answering `Ping` with `Pong` and propagating `Close`/errors.
+3. The broadcast-`Lagged` resync path uses the same helper, so a resync cannot recreate the same stall.
+
+Delivery semantics are unchanged: rows stay `delivered = 0` until the client acks, so a connection that dies mid-backlog still re-sends from the last unacked row.
+
+**Mitigation:** Before the code fix shipped, the affected client's 513 stuck synthetic messages (`WSBIG-*`, `SSEFIX-*`, `UIUPDATE-*`) were marked delivered in the shared VPS database to stop the loop immediately.
+
+**Verification:** `cargo test -p notifyhub-server` — 10 passed. The release binary was deployed to the shared VPS; the phone reconnected and stayed on one connection for 90+ seconds with zero disconnects and backlog 0, where it previously reconnected every ~60s.
+
+**Affected:** Server WebSocket transport only. Client code unchanged.
+
+**Status:** Fixed and deployed.
