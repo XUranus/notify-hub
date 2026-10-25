@@ -66,6 +66,7 @@ import com.notifyhub.client.data.ConfigStore
 import com.notifyhub.client.data.I18n
 import com.notifyhub.client.data.MessageStore
 import com.notifyhub.client.data.i18n
+import com.notifyhub.client.service.FcmSync
 import com.notifyhub.client.service.KeepAliveHelper
 import com.notifyhub.client.service.KeepAliveWorker
 import com.notifyhub.client.ui.theme.palettes
@@ -253,6 +254,10 @@ fun SettingsScreen(
                         onCheckedChange = {
                             fcmEnabled = it
                             ConfigStore.setFcmEnabled(context, it)
+                            // Push the change to the server now. Without this, "on" waited for
+                            // the next service start to upload a token, and "off" never actually
+                            // stopped server pushes — register without a token keeps the old one.
+                            FcmSync.syncNow(context)
                         }
                     )
                 }

@@ -202,6 +202,16 @@ class PollService : Service() {
     // Reconnect backoff delay — instance variable to avoid static leaks across service restarts
     @Volatile private var reconnectDelay = RECONNECT_BASE_MS
 
+    /**
+     * Monotonic token bumped on every intentional teardown (stopPolling, mode switch, re-login).
+     * Connection callbacks capture the value at client creation. OkHttp delivers close/failure
+     * callbacks asynchronously, so a deliberate stop's callback can arrive after the replacement
+     * connection is already up — and scheduleReconnect's mode guard cannot catch a same-mode
+     * restart. A stale callback sees a moved epoch and is ignored instead of tearing the new
+     * connection down.
+     */
+    @Volatile private var connectionEpoch = 0L
+
     private fun startPolling() {
         if (pollJob?.isActive == true) return
         isRunning = true
@@ -233,13 +243,20 @@ class PollService : Service() {
 
             // Fetch FCM token (if enabled in settings and Firebase is configured)
             var fcmToken: String? = null
+            // An explicit clear on the disabled path: a plain register keeps the old token
+            // server-side, so FCM-off would keep receiving (and discarding) pushes until the
+            // token expired on Google's side.
+            var clearFcmToken = false
             if (ConfigStore.isFcmEnabled(this@PollService)) {
                 val fcmTimeout = ConfigStore.getFcmTokenTimeout(this@PollService)
                 try {
-                    // Delete old token first to force refresh (fixes stale tokens from old Firebase projects)
+                    // Never delete the token here. Deleting invalidates the registration the
+                    // server is still holding; if the following fetch or upload fails, every
+                    // later FCM send returns 404 UNREGISTERED and push stays dead until a
+                    // restart happens to win that race. Fetch the current token instead and
+                    // let onNewToken/FcmSync handle genuine rotations.
                     val fcm = com.google.firebase.messaging.FirebaseMessaging.getInstance()
-                    withTimeoutOrNull(2000L) { fcm.deleteToken().await() }
-                    AppLogger.i(TAG, "Old FCM token deleted, fetching new one (timeout=${fcmTimeout}ms)...")
+                    AppLogger.i(TAG, "Fetching FCM token (timeout=${fcmTimeout}ms)...")
 
                     fcmToken = withTimeoutOrNull(fcmTimeout) {
                         fcm.token.await()
@@ -253,14 +270,15 @@ class PollService : Service() {
                     AppLogger.w(TAG, "Could not get FCM token (Firebase may not be configured): ${e.message}")
                 }
             } else {
-                AppLogger.i(TAG, "FCM disabled in settings, skipping token fetch")
+                AppLogger.i(TAG, "FCM disabled in settings, clearing server token")
+                clearFcmToken = true
             }
 
             // Initial registration with retry
             AppLogger.d(TAG, "Attempting register...")
             var registered = false
             for (attempt in 1..3) {
-                registered = api.register(config.clientUuid, config.clientName, fcmToken)
+                registered = api.register(config.clientUuid, config.clientName, fcmToken, clearFcmToken)
                 AppLogger.d(TAG, "Register attempt $attempt result: $registered")
                 if (registered) break
                 if (attempt < 3) delay(2000)
@@ -276,6 +294,10 @@ class PollService : Service() {
 
     /** Start a specific connection mode. Stops any previous mode first. */
     private fun startMode(mode: String, config: ClientConfig, jwt: String, api: ApiClient) {
+        // Intentional teardown of whatever ran before: any close/failure callback it emits from
+        // here on belongs to a stale connection and must not schedule a reconnect over this one.
+        connectionEpoch++
+
         // Stop previous mode and cancel any pending reconnect
         reconnectJob?.cancel()
         reconnectJob = null
@@ -304,12 +326,20 @@ class PollService : Service() {
     /**
      * Schedule a reconnect with exponential backoff. Reloads fresh config/JWT after the delay
      * to avoid stale credentials. Deduplicates: no-op if mode changed or a reconnect is already pending.
+     *
+     * [epoch] is the connection generation the callback's client was created under; a callback
+     * from a connection that has since been replaced is dropped here, so it cannot stop or
+     * schedule over the live one.
      */
-    private fun scheduleReconnect(mode: String, onStop: () -> Unit) {
+    private fun scheduleReconnect(epoch: Long, mode: String, onStop: () -> Unit) {
         // A deliberate stop must stay stopped: stopping a client produces a close/failure callback,
         // and without this guard that callback would immediately schedule a reconnect.
         if (stopping) {
             AppLogger.d(TAG, "Not reconnecting ($mode): a stop is in progress")
+            return
+        }
+        if (epoch != connectionEpoch) {
+            AppLogger.d(TAG, "Not reconnecting ($mode): stale connection callback")
             return
         }
         if (ConfigStore.getConnectionMode(this@PollService) != mode || reconnectJob?.isActive == true) return
@@ -318,7 +348,11 @@ class PollService : Service() {
             val delay = reconnectDelay
             reconnectDelay = (reconnectDelay * 2).coerceAtMost(RECONNECT_MAX_MS)
             delay(delay)
-            if (isActive) {
+            // Re-check after the backoff: the user may have switched modes, stopped the service,
+            // or re-logged-in (new epoch) while this job was sleeping.
+            if (isActive && epoch == connectionEpoch
+                && ConfigStore.getConnectionMode(this@PollService) == mode
+            ) {
                 val freshConfig = ConfigStore.load(this@PollService)
                 val freshJwt = freshConfig.jwtToken
                 val freshApi = ApiClient(freshConfig.serverUrl, freshJwt)
@@ -487,11 +521,18 @@ class PollService : Service() {
      * [restart] re-establishes that same mode with fresh credentials.
      */
     private fun reloginAfterAuthError(
+        epoch: Long,
         config: ClientConfig,
         mode: String,
         stopClient: () -> Unit,
         restart: (ClientConfig, String, ApiClient) -> Unit,
     ) {
+        if (epoch != connectionEpoch) {
+            AppLogger.d(TAG, "Ignoring stale auth-error callback ($mode): connection was replaced")
+            return
+        }
+        // Any close/failure callback the torn-down client emits from here on is stale.
+        connectionEpoch++
         scope.launch {
             stopClient()
             if (config.username.isNotBlank()) {
@@ -523,6 +564,7 @@ class PollService : Service() {
     }
 
     private fun startSseMode(config: ClientConfig, jwt: String, api: ApiClient) {
+        val epoch = connectionEpoch
         sseClient = SseClient(
             serverUrl = config.serverUrl,
             jwtToken = jwt,
@@ -542,16 +584,16 @@ class PollService : Service() {
             },
             onError = { e ->
                 AppLogger.e(TAG, "SSE error: ${e.message}")
-                scheduleReconnect("sse") { sseClient?.stop(); sseClient = null }
+                scheduleReconnect(epoch, "sse") { sseClient?.stop(); sseClient = null }
             },
             onClosed = {
                 AppLogger.w(TAG, "SSE closed")
-                scheduleReconnect("sse") { sseClient?.stop(); sseClient = null }
+                scheduleReconnect(epoch, "sse") { sseClient?.stop(); sseClient = null }
             },
             onAuthError = {
                 AppLogger.w(TAG, "SSE auth error (401), re-logging in...")
                 reloginAfterAuthError(
-                    config, "sse",
+                    epoch, config, "sse",
                     stopClient = { sseClient?.stop(); sseClient = null },
                     restart = ::startSseMode,
                 )
@@ -561,6 +603,7 @@ class PollService : Service() {
     }
 
     private fun startWsMode(config: ClientConfig, jwt: String, api: ApiClient) {
+        val epoch = connectionEpoch
         wsClient = WsClient(
             serverUrl = config.serverUrl,
             jwtToken = jwt,
@@ -580,16 +623,16 @@ class PollService : Service() {
             },
             onError = { e ->
                 AppLogger.e(TAG, "WS error: ${e.message}")
-                scheduleReconnect("ws") { wsClient?.stop(); wsClient = null }
+                scheduleReconnect(epoch, "ws") { wsClient?.stop(); wsClient = null }
             },
             onClosed = {
                 AppLogger.w(TAG, "WS closed")
-                scheduleReconnect("ws") { wsClient?.stop(); wsClient = null }
+                scheduleReconnect(epoch, "ws") { wsClient?.stop(); wsClient = null }
             },
             onAuthError = {
                 AppLogger.w(TAG, "WS auth error (401), re-logging in...")
                 reloginAfterAuthError(
-                    config, "ws",
+                    epoch, config, "ws",
                     stopClient = { wsClient?.stop(); wsClient = null },
                     restart = ::startWsMode,
                 )
@@ -645,6 +688,10 @@ class PollService : Service() {
         // had just been told to drop.
         stopping = true
         try {
+            // Any callback the clients being stopped emit from here on is stale and must not
+            // schedule a reconnect over the next connection.
+            connectionEpoch++
+
             // Flush pending notifications before stopping
             synchronized(pendingMessages) {
                 if (pendingMessages.isNotEmpty()) {

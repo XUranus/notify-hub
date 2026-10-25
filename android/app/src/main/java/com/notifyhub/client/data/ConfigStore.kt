@@ -42,6 +42,39 @@ object ConfigStore {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    // ── Credential storage ──
+    // Password and JWT are sealed with SecretBox (AndroidKeyStore AES-GCM) before they touch
+    // disk. Legacy plaintext from before the encryption existed is upgraded in place on the
+    // first load after the update.
+
+    @Volatile private var secretsUpgraded = false
+
+    /** Read a credential field: sealed values are decrypted, legacy plaintext passes through.
+     *  A value that cannot be decrypted (prefs restored onto a different device, where the
+     *  Keystore key does not exist) reads as empty — the same state as a fresh install, so the
+     *  login flow recovers instead of looping on a broken token. */
+    private fun readSecret(p: SharedPreferences, key: String): String {
+        val stored = p.getString(key, "") ?: ""
+        if (stored.isEmpty() || !SecretBox.isSealed(stored)) return stored
+        return SecretBox.unseal(stored) ?: ""
+    }
+
+    /** Seal a credential before writing. Falls back to plaintext (logged by SecretBox) on
+     *  devices where the Keystore is unusable, so notifications keep working. */
+    private fun sealSecret(value: String): String =
+        if (value.isEmpty() || SecretBox.isSealed(value)) value else SecretBox.seal(value) ?: value
+
+    private fun upgradeLegacySecrets(p: SharedPreferences) {
+        if (secretsUpgraded) return
+        secretsUpgraded = true
+        for (key in listOf(KEY_PASSWORD, KEY_JWT_TOKEN)) {
+            val stored = p.getString(key, "") ?: ""
+            if (stored.isNotEmpty() && !SecretBox.isSealed(stored)) {
+                SecretBox.seal(stored)?.let { sealed -> p.edit().putString(key, sealed).apply() }
+            }
+        }
+    }
+
     fun load(context: Context): ClientConfig {
         val p = prefs(context)
         var uuid = p.getString(KEY_CLIENT_UUID, null)
@@ -49,6 +82,7 @@ object ConfigStore {
             uuid = DeviceId.generate(context)
             p.edit().putString(KEY_CLIENT_UUID, uuid).apply()
         }
+        upgradeLegacySecrets(p)
         // Use last username for auto-fill if current username is empty
         val username = p.getString(KEY_USERNAME, "")?.ifBlank {
             p.getString(KEY_LAST_USERNAME, "") ?: ""
@@ -56,8 +90,8 @@ object ConfigStore {
         val config = ClientConfig(
             serverUrl = p.getString(KEY_SERVER_URL, "") ?: "",
             username = username,
-            password = p.getString(KEY_PASSWORD, "") ?: "",
-            jwtToken = p.getString(KEY_JWT_TOKEN, "") ?: "",
+            password = readSecret(p, KEY_PASSWORD),
+            jwtToken = readSecret(p, KEY_JWT_TOKEN),
             clientUuid = uuid,
             clientName = p.getString(KEY_CLIENT_NAME, android.os.Build.MODEL) ?: android.os.Build.MODEL
         )
@@ -72,8 +106,8 @@ object ConfigStore {
         prefs(context).edit().apply {
             putString(KEY_SERVER_URL, config.serverUrl)
             putString(KEY_USERNAME, config.username)
-            putString(KEY_PASSWORD, config.password)
-            putString(KEY_JWT_TOKEN, config.jwtToken)
+            putString(KEY_PASSWORD, sealSecret(config.password))
+            putString(KEY_JWT_TOKEN, sealSecret(config.jwtToken))
             putString(KEY_CLIENT_NAME, config.clientName)
             apply()
         }
@@ -81,7 +115,7 @@ object ConfigStore {
     }
 
     fun saveJwtToken(context: Context, jwtToken: String) {
-        prefs(context).edit().putString(KEY_JWT_TOKEN, jwtToken).apply()
+        prefs(context).edit().putString(KEY_JWT_TOKEN, sealSecret(jwtToken)).apply()
     }
 
     fun clearJwt(context: Context) {
@@ -251,7 +285,10 @@ object ConfigStore {
      *
      * `includeSecrets` defaults to false: the file is named like something you would share or sync,
      * and `notifyhub_config` holds the account password and a live JWT, so the default export used
-     * to carry full credentials into Downloads or a cloud drive.
+     * to carry full credentials into Downloads or a cloud drive. With `includeSecrets = true` the
+     * exported values are the Keystore-sealed forms — they decrypt only on this device, so a
+     * backup restored elsewhere yields empty credentials and a fresh login instead of a live
+     * session, and only values saved after this encryption existed are sealed at all.
      */
     fun backupToJson(context: Context, includeSecrets: Boolean = false): String {
         val root = JSONObject()

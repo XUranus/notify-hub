@@ -89,7 +89,7 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         }
     }
 
-    fun register(uuid: String, name: String, fcmToken: String? = null): Boolean {
+    fun register(uuid: String, name: String, fcmToken: String? = null, clearFcmToken: Boolean = false): Boolean {
         val arch = (System.getProperty("os.arch") as? String) ?: "arm64"
         val payload = mutableMapOf<String, Any>(
             "uuid" to uuid,
@@ -103,6 +103,10 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         )
         if (!fcmToken.isNullOrBlank()) {
             payload["fcmToken"] = fcmToken
+        } else if (clearFcmToken) {
+            // The server keeps the stored token when the field is omitted, so an explicit
+            // empty string is the only way to actually stop server-side FCM delivery.
+            payload["fcmToken"] = ""
         }
         val body = gson.toJson(payload)
 

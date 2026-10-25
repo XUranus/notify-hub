@@ -43,13 +43,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
 
     /**
      * Called when a new FCM registration token is generated.
-     * Uploads the token to the server so it can send push notifications.
+     *
+     * Delegates to FcmSync: uploads the fresh token when FCM is enabled, and clears the
+     * server-side one when disabled — a rotation would otherwise resurrect server pushes
+     * for a user who turned FCM off (the old flow uploaded unconditionally).
      */
     override fun onNewToken(token: String) {
         AppLogger.d(TAG, "FCM token refreshed")
-        scope.launch {
-            uploadFcmToken(token)
-        }
+        FcmSync.syncNow(this)
     }
 
     /**
@@ -128,39 +129,26 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 }
 
                 // M3: Delegate to PollService's debounce pipeline if running,
-                // otherwise show notification directly as fallback
-                if (PollService.isRunning) {
+                // otherwise show notification directly as fallback. Both only for messages
+                // save() considered new: SSE often delivers the same push id milliseconds
+                // apart, and enqueueing the raw message double-notifies (the debounce
+                // pipeline trusts its callers to pre-filter duplicates).
+                if (newMessages.isEmpty()) {
+                    AppLogger.d(TAG, "FCM message was a duplicate, nothing to notify")
+                } else if (PollService.isRunning) {
                     AppLogger.d(TAG, "PollService is running, enqueuing message into debounce pipeline")
-                    PollService.enqueueMessages(listOf(pushMsg))
+                    PollService.enqueueMessages(newMessages)
                 } else {
                     // The shared dispatcher, which consults the mute setting. This fallback used to
                     // post regardless of it — precisely when FCM is the only delivery channel.
                     AppLogger.d(TAG, "PollService not running, dispatching notification directly")
-                    NotificationDispatcher.dispatch(this@MyFirebaseMessagingService, pushMsg)
+                    for (msg in newMessages) {
+                        NotificationDispatcher.dispatch(this@MyFirebaseMessagingService, msg)
+                    }
                 }
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Failed to save FCM message", e)
             }
-        }
-    }
-
-    private fun uploadFcmToken(token: String) {
-        try {
-            val config = ConfigStore.load(this)
-            if (config.jwtToken.isBlank() || config.serverUrl.isBlank()) {
-                AppLogger.w(TAG, "Cannot upload FCM token: not configured")
-                return
-            }
-
-            val api = ApiClient(config.serverUrl, config.jwtToken)
-            val success = api.register(config.clientUuid, config.clientName, fcmToken = token)
-            if (success) {
-                AppLogger.d(TAG, "FCM token uploaded successfully")
-            } else {
-                AppLogger.w(TAG, "Failed to upload FCM token")
-            }
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Error uploading FCM token", e)
         }
     }
 }

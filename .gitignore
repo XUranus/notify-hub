@@ -39,6 +39,8 @@ android/.cxx/
 *.jks
 *.keystore
 keystore.properties
+# Google OAuth/API client secrets dropped next to the signing material.
+android/keystore/secret/
 
 # Runtime data
 # Enumerated rather than a bare `data/`: that pattern matches any directory named `data` at any
