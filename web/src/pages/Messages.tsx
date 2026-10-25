@@ -10,7 +10,7 @@ import { messagesApi, topicsApi } from '@/lib/api'
 import { useTranslation } from '@/lib/i18n'
 import { POLL_INTERVAL_MS, COPY_TIMEOUT_MS } from '@/lib/constants'
 import { RefreshCw, RotateCw, Trash2, Download, Paperclip, ExternalLink, SlidersHorizontal, ChevronDown, Copy, Check } from 'lucide-react'
-import { formatDate, toDate } from '@/lib/utils'
+import { formatDate, shortId, toDate } from '@/lib/utils'
 import { toast } from 'sonner'
 
 interface Message {
@@ -458,23 +458,23 @@ export default function Messages() {
 
       <Card>
         <CardContent className="p-0 overflow-x-auto">
-          <table className="w-full min-w-[800px]">
+          <table className="w-full min-w-[960px] table-fixed">
             <thead>
               <tr className="border-b">
-                {col('id') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colId')}</th>}
-                {col('channel') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[80px]">{t('messages.colChannel')}</th>}
-                {col('to') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colTo')}</th>}
-                {col('subject') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colSubject')}</th>}
-                {col('summary') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colSummary')}</th>}
-                {col('topic') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colTopic')}</th>}
-                {col('tags') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colTags')}</th>}
-                {col('priority') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[50px]">{t('messages.colPriority')}</th>}
-                {col('format') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[60px]">{t('messages.colFormat')}</th>}
-                {col('status') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[80px]">{t('messages.colStatus')}</th>}
-                {col('retries') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[50px]">{t('messages.colRetries')}</th>}
-                {col('duration') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[60px]">{t('messages.colDuration')}</th>}
-                {col('created') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[120px]">{t('messages.colCreated')}</th>}
-                {col('actions') && <th className="text-right px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[60px]">{t('messages.colActions')}</th>}
+                {col('id') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[96px]">{t('messages.colId')}</th>}
+                {col('channel') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[112px]">{t('messages.colChannel')}</th>}
+                {col('to') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[140px]">{t('messages.colTo')}</th>}
+                {col('subject') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[220px]">{t('messages.colSubject')}</th>}
+                {col('summary') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[250px]">{t('messages.colSummary')}</th>}
+                {col('topic') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[120px]">{t('messages.colTopic')}</th>}
+                {col('tags') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[140px]">{t('messages.colTags')}</th>}
+                {col('priority') && <th className="text-center px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[64px]">{t('messages.colPriority')}</th>}
+                {col('format') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[72px]">{t('messages.colFormat')}</th>}
+                {col('status') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[100px]">{t('messages.colStatus')}</th>}
+                {col('retries') && <th className="text-center px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[64px]">{t('messages.colRetries')}</th>}
+                {col('duration') && <th className="text-center px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[72px]">{t('messages.colDuration')}</th>}
+                {col('created') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[156px]">{t('messages.colCreated')}</th>}
+                {col('actions') && <th className="text-right px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[68px]">{t('messages.colActions')}</th>}
               </tr>
             </thead>
             <tbody>
@@ -482,19 +482,19 @@ export default function Messages() {
                 // Skeleton rows while loading
                 Array.from({ length: 5 }).map((_, i) => (
                   <tr key={`skeleton-${i}`} className="border-b">
-                    {col('id') && <td className="px-3 py-2"><Skeleton className="h-4 w-16" /></td>}
+                    {col('id') && <td className="px-3 py-2"><Skeleton className="h-4 w-12" /></td>}
                     {col('channel') && <td className="px-3 py-2"><Skeleton className="h-5 w-14" /></td>}
-                    {col('to') && <td className="px-3 py-2"><Skeleton className="h-4 w-32" /></td>}
-                    {col('subject') && <td className="px-3 py-2"><Skeleton className="h-4 w-48" /></td>}
+                    {col('to') && <td className="px-3 py-2"><Skeleton className="h-4 w-20" /></td>}
+                    {col('subject') && <td className="px-3 py-2"><Skeleton className="h-4 w-40" /></td>}
                     {col('summary') && <td className="px-3 py-2"><Skeleton className="h-4 w-40" /></td>}
-                    {col('topic') && <td className="px-3 py-2"><Skeleton className="h-5 w-20" /></td>}
+                    {col('topic') && <td className="px-3 py-2"><Skeleton className="h-5 w-16" /></td>}
                     {col('tags') && <td className="px-3 py-2"><Skeleton className="h-4 w-16" /></td>}
-                    {col('priority') && <td className="px-3 py-2"><Skeleton className="h-4 w-8 mx-auto" /></td>}
-                    {col('format') && <td className="px-3 py-2"><Skeleton className="h-5 w-12" /></td>}
-                    {col('status') && <td className="px-3 py-2"><Skeleton className="h-5 w-16" /></td>}
-                    {col('retries') && <td className="px-3 py-2"><Skeleton className="h-4 w-10 mx-auto" /></td>}
-                    {col('duration') && <td className="px-3 py-2"><Skeleton className="h-4 w-12 mx-auto" /></td>}
-                    {col('created') && <td className="px-3 py-2"><Skeleton className="h-4 w-28" /></td>}
+                    {col('priority') && <td className="px-3 py-2"><Skeleton className="h-4 w-6 mx-auto" /></td>}
+                    {col('format') && <td className="px-3 py-2"><Skeleton className="h-5 w-10" /></td>}
+                    {col('status') && <td className="px-3 py-2"><Skeleton className="h-5 w-14" /></td>}
+                    {col('retries') && <td className="px-3 py-2"><Skeleton className="h-4 w-8 mx-auto" /></td>}
+                    {col('duration') && <td className="px-3 py-2"><Skeleton className="h-4 w-10 mx-auto" /></td>}
+                    {col('created') && <td className="px-3 py-2"><Skeleton className="h-4 w-24" /></td>}
                     {col('actions') && <td className="px-3 py-2"><Skeleton className="h-6 w-12 ml-auto" /></td>}
                   </tr>
                 ))
@@ -502,6 +502,7 @@ export default function Messages() {
                 <>
                   {filteredMessages.map((msg) => {
                     const tags = parseTags(msg.tags)
+                    const channelLabel = msg.channelName || t(`common.${msg.channelType}`) || msg.channelType
                     return (
                     <tr
                       key={msg.id}
@@ -509,30 +510,38 @@ export default function Messages() {
                       onClick={() => setSelectedMsg(msg)}
                     >
                       {col('id') && (
-                        <td className="px-3 py-1.5 text-xs">
-                          <Badge variant="secondary" className="text-[10px] font-mono">{msg.id}</Badge>
+                        <td className="px-3 py-1.5 text-xs whitespace-nowrap">
+                          <Badge variant="secondary" className="text-[10px] font-mono" title={msg.id}>{shortId(msg.id)}</Badge>
                         </td>
                       )}
                       {col('channel') && (
-                        <td className="px-3 py-1.5 text-xs whitespace-nowrap">
-                          <Badge variant="outline" className="text-xs">
-                            {msg.channelName || t(`common.${msg.channelType}`) || msg.channelType}
+                        <td className="px-3 py-1.5 text-xs">
+                          <Badge variant="outline" className="text-xs max-w-full">
+                            <span className="min-w-0 truncate" title={channelLabel}>{channelLabel}</span>
                           </Badge>
                         </td>
                       )}
-                      {col('to') && <td className="px-3 py-1.5 text-xs whitespace-nowrap"><Badge variant="outline" className="text-xs font-normal">{msg.toAddress}</Badge></td>}
-                      {col('subject') && <td className="px-3 py-1.5 text-xs max-w-[360px] truncate">{msg.subject || '—'}</td>}
-                      {col('summary') && <td className="px-3 py-1.5 text-xs max-w-[300px] truncate text-muted-foreground">{msg.body || '—'}</td>}
+                      {col('to') && (
+                        <td className="px-3 py-1.5 text-xs">
+                          <Badge variant="outline" className="text-xs font-normal max-w-full">
+                            <span className="min-w-0 truncate" title={msg.toAddress}>{msg.toAddress}</span>
+                          </Badge>
+                        </td>
+                      )}
+                      {col('subject') && <td className="px-3 py-1.5 text-xs truncate" title={msg.subject || undefined}>{msg.subject || '—'}</td>}
+                      {col('summary') && <td className="px-3 py-1.5 text-xs truncate text-muted-foreground" title={msg.body ? msg.body.slice(0, 300) : undefined}>{msg.body || '—'}</td>}
                       {col('topic') && (
                         <td className="px-3 py-1.5 text-xs whitespace-nowrap">
                           {msg.topicId ? (
-                            <Badge variant="outline" className="text-[10px]">{msg.topicId}</Badge>
+                            <Badge variant="outline" className="text-[10px] max-w-full" title={msg.topicId}>
+                              <span className="min-w-0 truncate">{shortId(msg.topicId)}</span>
+                            </Badge>
                           ) : <span className="text-muted-foreground">—</span>}
                         </td>
                       )}
                       {col('tags') && (
                         <td className="px-3 py-1.5">
-                          <div className="flex gap-1 flex-wrap max-w-[140px]">
+                          <div className="flex gap-1 flex-wrap max-w-full">
                             {tags.map((tag, i) => (
                               <Badge key={i} variant="outline" className="text-[10px] px-1 py-0">{tag}</Badge>
                             ))}
@@ -562,7 +571,7 @@ export default function Messages() {
                             {t(`status.${msg.status}`) || msg.status}
                           </Badge>
                           {msg.errorMessage && (
-                            <p className="text-[11px] text-destructive mt-0.5 max-w-[200px] truncate">
+                            <p className="text-[11px] text-destructive mt-0.5 max-w-full truncate" title={msg.errorMessage.slice(0, 300)}>
                               {msg.errorMessage}
                             </p>
                           )}

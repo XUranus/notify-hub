@@ -17,6 +17,11 @@ export function formatDate(date: string | number | Date): string {
   return toDate(date).toLocaleString()
 }
 
+/** Truncated id for list columns; the full value stays available via a tooltip or the detail view. */
+export function shortId(id: string, length = 8): string {
+  return id.length <= length ? id : `${id.slice(0, length)}…`
+}
+
 export function formatRelativeTime(date: string | number | Date): string {
   const now = Date.now()
   const then = toDate(date).getTime()

@@ -8,9 +8,9 @@ import { useConfirm } from '@/components/ui/confirm-dialog'
 import { pushApi } from '@/lib/api'
 import { useTranslation } from '@/lib/i18n'
 import { POLL_INTERVAL_MS } from '@/lib/constants'
-import { Trash2, Monitor, RefreshCw } from 'lucide-react'
+import { Trash2, RefreshCw } from 'lucide-react'
 import { formatDate } from '@/lib/utils'
-import { type PushClient, osLabels, osIcons, isOnline } from '@/lib/push-clients'
+import { type PushClient, osLabels, pushClientIcon, isOnline } from '@/lib/push-clients'
 
 export default function PushClients() {
   const { t } = useTranslation()
@@ -103,7 +103,7 @@ export default function PushClients() {
                 <>
                   {clients.map((client) => {
                     const online = isOnline(client.lastSeenAt)
-                    const Icon = osIcons[client.os] || Monitor
+                    const Icon = pushClientIcon(client)
                     return (
                       <tr key={client.uuid} className="border-b hover:bg-muted/50">
                         <td className="px-4 py-1.5 text-xs whitespace-nowrap"><Badge variant="secondary" className="text-[10px] font-mono">{client.uuid}</Badge></td>

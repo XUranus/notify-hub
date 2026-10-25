@@ -6,12 +6,12 @@ import { useConfirm } from '@/components/ui/confirm-dialog'
 import { channelsApi, pushApi, tokensApi } from '@/lib/api'
 import { useTranslation } from '@/lib/i18n'
 import { formatDate } from '@/lib/utils'
-import { type PushClient, osLabels, osIcons, isOnline } from '@/lib/push-clients'
+import { type PushClient, osLabels, pushClientIcon, isOnline } from '@/lib/push-clients'
 import { ChannelFormDialog } from '@/components/channels/ChannelFormDialog'
 import { QrPairingDialog } from '@/components/channels/QrPairingDialog'
 import {
   Plus, Trash2, Radio, Mail, Smartphone, Pencil,
-  TestTube, Loader2, Star, Monitor, RefreshCw, QrCode, AlertTriangle,
+  TestTube, Loader2, Star, RefreshCw, QrCode, AlertTriangle,
 } from 'lucide-react'
 
 /* ── Channel types ── */
@@ -493,7 +493,7 @@ export default function Channels() {
             <tbody>
               {paginatedClients.map((client) => {
                 const online = isOnline(client.lastSeenAt)
-                const Icon = osIcons[client.os] || Monitor
+                const Icon = pushClientIcon(client)
                 return (
                   <tr key={client.uuid} className="border-b hover:bg-muted/50">
                     <td className="px-4 py-1.5 text-xs whitespace-nowrap"><Badge variant="secondary" className="text-[10px] font-mono">{client.uuid}</Badge></td>

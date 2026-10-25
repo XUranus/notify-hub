@@ -6,7 +6,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { statsApi, messagesApi } from '@/lib/api'
 import { useTranslation } from '@/lib/i18n'
 import { POLL_INTERVAL_MS } from '@/lib/constants'
-import { formatDate, toDate } from '@/lib/utils'
+import { formatDate, shortId, toDate } from '@/lib/utils'
 import { useNavigate } from 'react-router-dom'
 import {
   AreaChart,
@@ -302,35 +302,40 @@ export default function Dashboard() {
               {t('dashboard.viewAll')} <ArrowRight className="h-3 w-3" />
             </Button>
           </div>
-          <table className="w-full min-w-[600px]">
+          <table className="w-full min-w-[900px] table-fixed">
             <thead>
               <tr className="border-b">
-                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">ID</th>
-                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colChannel')}</th>
-                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colTo')}</th>
+                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[96px]">ID</th>
+                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[112px]">{t('messages.colChannel')}</th>
+                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[132px]">{t('messages.colTo')}</th>
                 <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colSubject')}</th>
                 <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colSummary')}</th>
-                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colStatus')}</th>
-                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colCreated')}</th>
+                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[96px]">{t('messages.colStatus')}</th>
+                <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[156px]">{t('messages.colCreated')}</th>
               </tr>
             </thead>
             <tbody>
               {recentMessages.length > 0 ? recentMessages.map((msg) => {
                 const Icon = CHANNEL_ICONS[msg.channelType] || MessageSquare
+                const channelLabel = msg.channelName || t(`common.${msg.channelType}`) || msg.channelType
                 return (
                   <tr key={msg.id} className="border-b hover:bg-muted/50 transition-colors cursor-pointer" onClick={() => navigate('/messages')}>
-                    <td className="px-3 py-1.5 text-xs">
-                      <Badge variant="secondary" className="text-[10px] font-mono">{msg.id}</Badge>
-                    </td>
                     <td className="px-3 py-1.5 text-xs whitespace-nowrap">
-                      <Badge variant="outline" className="text-[10px] gap-1">
-                        <Icon className="h-3 w-3" />
-                        {msg.channelName || t(`common.${msg.channelType}`) || msg.channelType}
+                      <Badge variant="secondary" className="text-[10px] font-mono" title={msg.id}>{shortId(msg.id)}</Badge>
+                    </td>
+                    <td className="px-3 py-1.5 text-xs">
+                      <Badge variant="outline" className="text-[10px] gap-1 max-w-full">
+                        <Icon className="h-3 w-3 shrink-0" />
+                        <span className="min-w-0 truncate" title={channelLabel}>{channelLabel}</span>
                       </Badge>
                     </td>
-                    <td className="px-3 py-1.5 text-xs whitespace-nowrap"><Badge variant="outline" className="text-xs font-normal">{msg.toAddress}</Badge></td>
-                    <td className="px-3 py-1.5 text-xs max-w-[160px] truncate">{msg.subject || '—'}</td>
-                    <td className="px-3 py-1.5 text-xs max-w-[200px] truncate text-muted-foreground">{msg.body || '—'}</td>
+                    <td className="px-3 py-1.5 text-xs">
+                      <Badge variant="outline" className="text-xs font-normal max-w-full">
+                        <span className="min-w-0 truncate" title={msg.toAddress}>{msg.toAddress}</span>
+                      </Badge>
+                    </td>
+                    <td className="px-3 py-1.5 text-xs truncate" title={msg.subject || undefined}>{msg.subject || '—'}</td>
+                    <td className="px-3 py-1.5 text-xs truncate text-muted-foreground" title={msg.body ? msg.body.slice(0, 300) : undefined}>{msg.body || '—'}</td>
                     <td className="px-3 py-1.5 text-xs">
                       <Badge className={`text-[10px] border ${statusColor(msg.status)}`}>
                         {t(`status.${msg.status}`) || msg.status}
@@ -362,34 +367,39 @@ export default function Dashboard() {
                 <Badge variant="destructive" className="text-[10px] px-1.5 py-0">{failedTotal}</Badge>
               </h3>
             </div>
-            <table className="w-full min-w-[600px]">
+            <table className="w-full min-w-[900px] table-fixed">
               <thead>
                 <tr className="border-b">
-                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">ID</th>
-                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colChannel')}</th>
-                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colTo')}</th>
+                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[96px]">ID</th>
+                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[112px]">{t('messages.colChannel')}</th>
+                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[132px]">{t('messages.colTo')}</th>
                   <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colSubject')}</th>
                   <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colSummary')}</th>
-                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground">{t('messages.colCreated')}</th>
+                  <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[156px]">{t('messages.colCreated')}</th>
                 </tr>
               </thead>
               <tbody>
                 {failedMessages.map((msg) => {
                   const FailIcon = CHANNEL_ICONS[msg.channelType] || MessageSquare
+                  const channelLabel = msg.channelName || t(`common.${msg.channelType}`) || msg.channelType
                   return (
                   <tr key={msg.id} className="border-b hover:bg-muted/50 transition-colors cursor-pointer" onClick={() => navigate('/messages')}>
-                    <td className="px-3 py-1.5 text-xs">
-                      <Badge variant="secondary" className="text-[10px] font-mono">{msg.id}</Badge>
-                    </td>
                     <td className="px-3 py-1.5 text-xs whitespace-nowrap">
-                      <Badge variant="outline" className="text-[10px] gap-1">
-                        <FailIcon className="h-3 w-3" />
-                        {msg.channelName || t(`common.${msg.channelType}`) || msg.channelType}
+                      <Badge variant="secondary" className="text-[10px] font-mono" title={msg.id}>{shortId(msg.id)}</Badge>
+                    </td>
+                    <td className="px-3 py-1.5 text-xs">
+                      <Badge variant="outline" className="text-[10px] gap-1 max-w-full">
+                        <FailIcon className="h-3 w-3 shrink-0" />
+                        <span className="min-w-0 truncate" title={channelLabel}>{channelLabel}</span>
                       </Badge>
                     </td>
-                    <td className="px-3 py-1.5 text-xs whitespace-nowrap"><Badge variant="outline" className="text-xs font-normal">{msg.toAddress}</Badge></td>
-                    <td className="px-3 py-1.5 text-xs max-w-[160px] truncate">{msg.subject || '—'}</td>
-                    <td className="px-3 py-1.5 text-xs max-w-[200px] truncate text-muted-foreground">{msg.body || '—'}</td>
+                    <td className="px-3 py-1.5 text-xs">
+                      <Badge variant="outline" className="text-xs font-normal max-w-full">
+                        <span className="min-w-0 truncate" title={msg.toAddress}>{msg.toAddress}</span>
+                      </Badge>
+                    </td>
+                    <td className="px-3 py-1.5 text-xs truncate" title={msg.subject || undefined}>{msg.subject || '—'}</td>
+                    <td className="px-3 py-1.5 text-xs truncate text-muted-foreground" title={msg.body ? msg.body.slice(0, 300) : undefined}>{msg.body || '—'}</td>
                     <td className="px-3 py-1.5 text-xs text-muted-foreground whitespace-nowrap">{formatDate(msg.createdAt)}</td>
                   </tr>
                 )})}

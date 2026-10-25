@@ -1,4 +1,4 @@
-import { Monitor, Smartphone } from 'lucide-react'
+import { Monitor, Smartphone, Tablet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { toDate } from '@/lib/utils'
 
@@ -21,6 +21,17 @@ export const osIcons: Record<string, LucideIcon> = {
   windows: Monitor,
   macos: Monitor,
   android: Smartphone,
+}
+
+// The reported form factor wins over the OS: an Android tablet and an Android phone share an
+// OS but not a silhouette. Clients that predate the form-factor report fall back to the OS icon.
+export function pushClientIcon(client: Pick<PushClient, 'os' | 'deviceType'>): LucideIcon {
+  switch (client.deviceType) {
+    case 'tablet': return Tablet
+    case 'phone': return Smartphone
+    case 'desktop': return Monitor
+    default: return osIcons[client.os] || Monitor
+  }
 }
 
 export const osLabels: Record<string, string> = {
