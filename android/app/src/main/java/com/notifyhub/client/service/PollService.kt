@@ -33,7 +33,6 @@ import android.util.Base64
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.*
-import kotlinx.coroutines.tasks.await
 import kotlin.coroutines.coroutineContext
 import java.io.File
 import java.net.URL
@@ -74,15 +73,28 @@ class PollService : Service() {
          */
         private var instance: PollService? = null
 
-        /** Feed messages into PollService's debounce pipeline (called by FCM) */
-        fun enqueueMessages(messages: List<PushMessage>) {
-            val svc = instance ?: return
-            if (!ConfigStore.isMuted(svc)) {
-                synchronized(svc.pendingMessages) {
-                    svc.pendingMessages.addAll(messages)
-                }
-                svc.debounceNotifications()
+        /**
+         * Feed messages into PollService's debounce pipeline (called by FCM).
+         * Returns false when the service is gone so the caller can dispatch directly instead
+         * of silently dropping the notification.
+         */
+        fun enqueueMessages(messages: List<PushMessage>): Boolean {
+            val svc = instance ?: return false
+            if (ConfigStore.isMuted(svc)) return true
+            synchronized(svc.pendingMessages) {
+                svc.pendingMessages.addAll(messages)
             }
+            svc.debounceNotifications()
+            return true
+        }
+
+        /**
+         * The persisted client uuid was replaced (the server reported it belonged to another
+         * account). The live stream and the ack path still address the old uuid, so reconnect —
+         * otherwise the new registration receives nothing on the already-open stream.
+         */
+        fun onClientUuidRotated() {
+            instance?.restart()
         }
     }
 
@@ -183,6 +195,13 @@ class PollService : Service() {
     @Volatile private var currentApi: ApiClient? = null  // For ack'ing messages
     @Volatile private var currentUuid: String? = null
 
+    /**
+     * Re-registration loop started when the initial register fails. Without it a first launch
+     * on a flaky network left the server with no client row, so no push_messages were created
+     * and SSE/WS/Poll had nothing to deliver until the service was manually restarted.
+     */
+    @Volatile private var registrationJob: Job? = null
+
     // Notification debounce: accumulate messages and notify in batches
     private val pendingMessages = mutableListOf<PushMessage>()
     @Volatile
@@ -231,64 +250,82 @@ class PollService : Service() {
                     isConnected.value = false
                     lastError.value = I18n["notif_conn_failed"]
                     showOfflineDialog.value = true
+                    // There is no poll loop behind these flags; leaving isRunning true made the
+                    // keep-alive worker believe the service was healthy and refuse to restart it.
+                    isRunning = false
+                    instance = null
                     return@launch
                 }
                 AppLogger.d(TAG, "No JWT, attempting login...")
                 val loginPair = loginAndCreateApi(config.serverUrl, config.username, config.password)
-                if (loginPair == null) return@launch
+                if (loginPair == null) {
+                    isRunning = false
+                    instance = null
+                    return@launch
+                }
                 jwt = loginPair.second
             }
 
-            var api = ApiClient(config.serverUrl, jwt)
+            // Register this install and apply the current FCM preference in one serialized step.
+            // FcmSync shares a lock with the settings toggle and onNewToken, so a toggle that
+            // happens during startup cannot be undone by the token this path read a moment ago.
+            // It can also rotate the client uuid when the server reports it belongs to another
+            // account (403), instead of leaving registration permanently broken.
+            val (effectiveConfig, registerResult) = FcmSync.syncWithUuidRecovery(
+                this@PollService,
+                config.copy(jwtToken = jwt),
+            )
+            config = effectiveConfig
+            val api = ApiClient(config.serverUrl, jwt)
 
-            // Fetch FCM token (if enabled in settings and Firebase is configured)
-            var fcmToken: String? = null
-            // An explicit clear on the disabled path: a plain register keeps the old token
-            // server-side, so FCM-off would keep receiving (and discarding) pushes until the
-            // token expired on Google's side.
-            var clearFcmToken = false
-            if (ConfigStore.isFcmEnabled(this@PollService)) {
-                val fcmTimeout = ConfigStore.getFcmTokenTimeout(this@PollService)
-                try {
-                    // Never delete the token here. Deleting invalidates the registration the
-                    // server is still holding; if the following fetch or upload fails, every
-                    // later FCM send returns 404 UNREGISTERED and push stays dead until a
-                    // restart happens to win that race. Fetch the current token instead and
-                    // let onNewToken/FcmSync handle genuine rotations.
-                    val fcm = com.google.firebase.messaging.FirebaseMessaging.getInstance()
-                    AppLogger.i(TAG, "Fetching FCM token (timeout=${fcmTimeout}ms)...")
-
-                    fcmToken = withTimeoutOrNull(fcmTimeout) {
-                        fcm.token.await()
-                    }
-                    if (fcmToken != null) {
-                        AppLogger.i(TAG, "FCM token obtained")
-                    } else {
-                        AppLogger.w(TAG, "FCM token fetch timed out")
-                    }
-                } catch (e: Exception) {
-                    AppLogger.w(TAG, "Could not get FCM token (Firebase may not be configured): ${e.message}")
-                }
-            } else {
-                AppLogger.i(TAG, "FCM disabled in settings, clearing server token")
-                clearFcmToken = true
-            }
-
-            // Initial registration with retry
-            AppLogger.d(TAG, "Attempting register...")
-            var registered = false
-            for (attempt in 1..3) {
-                registered = api.register(config.clientUuid, config.clientName, fcmToken, clearFcmToken)
-                AppLogger.d(TAG, "Register attempt $attempt result: $registered")
-                if (registered) break
-                if (attempt < 3) delay(2000)
-            }
-            if (registered) {
+            if (registerResult == ApiClient.RegisterResult.OK) {
                 isConnected.value = true
                 lastError.value = null
+            } else {
+                AppLogger.w(TAG, "Initial register failed ($registerResult); will retry in background")
+                scheduleRegistrationRetry(config, jwt)
             }
 
             startMode(mode, config, jwt, api)
+        }
+    }
+
+    /**
+     * Keep trying to register while the service runs. The connection itself may already work
+     * (an existing row from a previous run), so this does not gate the mode; it only repairs a
+     * missing row so the server can create push_messages again.
+     */
+    private fun scheduleRegistrationRetry(config: ClientConfig, jwt: String) {
+        if (registrationJob?.isActive == true) return
+        registrationJob = scope.launch {
+            var delayMs = 5_000L
+            while (isActive && !stopping) {
+                delay(delayMs)
+                if (!isActive || stopping) break
+                if (!ConfigStore.isConfigured(this@PollService)) break
+                // Reload: a re-login may have replaced the JWT (and already registered with it),
+                // or another path may have rotated the uuid.
+                val latest = ConfigStore.load(this@PollService)
+                if (latest.jwtToken.isNotBlank() && latest.jwtToken != jwt) break
+                val (effective, result) = FcmSync.syncWithUuidRecovery(
+                    this@PollService,
+                    latest.copy(jwtToken = jwt),
+                )
+                if (result == ApiClient.RegisterResult.OK) {
+                    AppLogger.i(TAG, "Background registration succeeded")
+                    currentUuid = effective.clientUuid
+                    isConnected.value = true
+                    lastError.value = null
+                    break
+                }
+                if (result == ApiClient.RegisterResult.FORBIDDEN) {
+                    // syncWithUuidRecovery already rotated and retried; another 403 means the
+                    // server keeps refusing, which retrying cannot fix here.
+                    AppLogger.w(TAG, "Background registration still forbidden after uuid rotation")
+                    break
+                }
+                delayMs = (delayMs * 2).coerceAtMost(60_000L)
+            }
         }
     }
 
@@ -318,7 +355,7 @@ class PollService : Service() {
             "sse" -> startSseMode(config, jwt, api)
             "ws" -> startWsMode(config, jwt, api)
             else -> {
-                modeJob = scope.launch { startPollMode(config, jwt, api) }
+                modeJob = scope.launch { startPollMode(config, api) }
             }
         }
     }
@@ -356,9 +393,21 @@ class PollService : Service() {
                 val freshConfig = ConfigStore.load(this@PollService)
                 val freshJwt = freshConfig.jwtToken
                 val freshApi = ApiClient(freshConfig.serverUrl, freshJwt)
+                // Re-register on every reconnect. A failed initial attempt is otherwise never
+                // repaired: the connection can look healthy while the server has no client row
+                // and therefore never creates another push_message for this device.
+                val (effective, result) = FcmSync.syncWithUuidRecovery(
+                    this@PollService,
+                    freshConfig.copy(jwtToken = freshJwt),
+                )
+                currentApi = freshApi
+                currentUuid = effective.clientUuid
+                if (result == ApiClient.RegisterResult.FAILED) {
+                    scheduleRegistrationRetry(effective, freshJwt)
+                }
                 when (mode) {
-                    "sse" -> startSseMode(freshConfig, freshJwt, freshApi)
-                    "ws" -> startWsMode(freshConfig, freshJwt, freshApi)
+                    "sse" -> startSseMode(effective, freshJwt, freshApi)
+                    "ws" -> startWsMode(effective, freshJwt, freshApi)
                 }
             }
         }
@@ -539,10 +588,19 @@ class PollService : Service() {
                 val reloginPair = loginAndCreateApi(config.serverUrl, config.username, config.password)
                 if (reloginPair != null) {
                     val (newApi, newJwt) = reloginPair
-                    newApi.register(config.clientUuid, config.clientName)
+                    // Register with the fresh credentials and apply the current FCM preference.
+                    // This also lets the server rotate a uuid owned by another account.
+                    val (effective, _) = FcmSync.syncWithUuidRecovery(
+                        this@PollService,
+                        config.copy(jwtToken = newJwt),
+                    )
                     // Only restart if the user has not switched modes in the meantime.
                     if (ConfigStore.getConnectionMode(this@PollService) == mode) {
-                        restart(config, newJwt, newApi)
+                        // Acks read these fields, and they used to be left pointing at the
+                        // expired JWT — so every ack after a re-login failed silently.
+                        currentApi = newApi
+                        currentUuid = effective.clientUuid
+                        restart(effective, newJwt, newApi)
                     }
                 } else {
                     AppLogger.e(TAG, "Re-login failed, clearing JWT")
@@ -641,14 +699,14 @@ class PollService : Service() {
         wsClient?.start()
     }
 
-    private suspend fun startPollMode(config: ClientConfig, jwt: String, api: ApiClient) {
+    private suspend fun startPollMode(config: ClientConfig, api: ApiClient) {
         AppLogger.d(TAG, "Poll loop started")
-        var currentApi = api
-        var currentJwt = jwt
+        var pollConfig = config
+        var pollApi = api
 
         while (coroutineContext.isActive) {
             try {
-                val (code, messages) = currentApi.pollRawResponse(config.clientUuid)
+                val (_, messages) = pollApi.pollRawResponse(pollConfig.clientUuid)
                 handleIncomingMessages(messages, "Poll")
                 handleConnectionRestored()
                 reconnectDelay = RECONNECT_BASE_MS  // Reset backoff on successful poll
@@ -656,14 +714,23 @@ class PollService : Service() {
                 // reconnect base, so the declared interval was a constant nothing read.
                 delay(POLL_INTERVAL_MS)
             } catch (e: PollException) {
-                if (e.code == 401 && config.username.isNotBlank()) {
+                if (e.code == 401 && pollConfig.username.isNotBlank()) {
                     AppLogger.w(TAG, "JWT expired (401), re-logging in...")
-                    val reloginPair = loginAndCreateApi(config.serverUrl, config.username, config.password)
+                    val reloginPair = loginAndCreateApi(pollConfig.serverUrl, pollConfig.username, pollConfig.password)
                     if (reloginPair != null) {
-                        currentApi = reloginPair.first
-                        currentJwt = reloginPair.second
+                        pollApi = reloginPair.first
+                        val newJwt = reloginPair.second
+                        val (effective, _) = FcmSync.syncWithUuidRecovery(
+                            this@PollService,
+                            pollConfig.copy(jwtToken = newJwt),
+                        )
+                        pollConfig = effective
+                        // This field is what handleIncomingMessages uses to ack. It used to be
+                        // shadowed by a local and left holding the expired JWT, so every ack
+                        // after a re-login failed and the server kept re-delivering.
+                        currentApi = pollApi
+                        currentUuid = pollConfig.clientUuid
                         AppLogger.d(TAG, "Re-login successful")
-                        currentApi.register(config.clientUuid, config.clientName)
                         continue
                     }
                 }
@@ -681,7 +748,7 @@ class PollService : Service() {
         AppLogger.d(TAG, "Poll loop ended")
     }
 
-    private fun stopPolling() {
+    private fun stopPolling(flushPending: Boolean = true) {
         // A deliberate stop. Set this before touching the clients: stopping an SSE or WS client
         // makes OkHttp deliver onFailure (cancel) or onClosed (close), and both of those used to
         // schedule a *reconnect* — so every intentional stop tried to resurrect the connection it
@@ -692,15 +759,18 @@ class PollService : Service() {
             // schedule a reconnect over the next connection.
             connectionEpoch++
 
-            // Flush pending notifications before stopping
+            // Flush pending notifications before stopping, except on logout: those messages
+            // belong to the account being left, and notifying them after the user signed out
+            // would show the previous account's content. They are cleared either way so the
+            // next account cannot inherit them.
             synchronized(pendingMessages) {
-                if (pendingMessages.isNotEmpty()) {
+                if (flushPending && pendingMessages.isNotEmpty()) {
                     val toNotify = pendingMessages.toList()
-                    pendingMessages.clear()
                     for (msg in toNotify) {
                         dispatchNotification(msg)
                     }
                 }
+                pendingMessages.clear()
             }
             pollJob?.cancel()
             pollJob = null
@@ -717,6 +787,8 @@ class PollService : Service() {
             // by a previous failure outlived the stop that followed it.
             reconnectJob?.cancel()
             reconnectJob = null
+            registrationJob?.cancel()
+            registrationJob = null
             isConnected.value = false
             isRunning = false
             instance = null
@@ -738,7 +810,9 @@ class PollService : Service() {
         isOfflineMode.value = false
         showOfflineDialog.value = false
         wasConnected = false
-        stopPolling()
+        // The queued messages belong to the account being left; do not surface them after the
+        // switch, when the notification would appear alongside the new account's data.
+        stopPolling(flushPending = false)
     }
 
     private fun handlePollError(e: Exception) {

@@ -1,6 +1,6 @@
-use axum::extract::{State, WebSocketUpgrade, Path};
 use axum::extract::ws::{Message, WebSocket};
-use axum::routing::{delete, get, post, patch};
+use axum::extract::{Path, State, WebSocketUpgrade};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::StreamExt;
 use serde::Deserialize;
@@ -9,10 +9,12 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
 use notifyhub_common::error::AppError;
-use notifyhub_common::schemas::{RegisterPushClientRequest, UpdatePushClientRequest, AckPushRequest};
+use notifyhub_common::schemas::{
+    AckPushRequest, RegisterPushClientRequest, UpdatePushClientRequest,
+};
 use notifyhub_common::types::ApiResponse;
 
-use crate::auth::middleware::{AuthUser, require_admin};
+use crate::auth::middleware::{require_admin, AuthUser};
 use crate::AppState;
 
 /// How many undelivered messages go out in one reconnect batch.
@@ -29,17 +31,18 @@ pub struct PushState {
 
 impl PushState {
     pub fn new() -> Self {
-        Self { channels: Arc::new(RwLock::new(HashMap::new())) }
+        Self {
+            channels: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub async fn subscribe(&self, client_uuid: &str) -> broadcast::Receiver<serde_json::Value> {
         let mut channels = self.channels.write().await;
-        let tx = channels.entry(client_uuid.to_string())
-            .or_insert_with(|| {
-                // 64 slots: enough for burst delivery, saves ~9KB per client vs 256
-                let (tx, _) = broadcast::channel(64);
-                tx
-            });
+        let tx = channels.entry(client_uuid.to_string()).or_insert_with(|| {
+            // 64 slots: enough for burst delivery, saves ~9KB per client vs 256
+            let (tx, _) = broadcast::channel(64);
+            tx
+        });
         tx.subscribe()
     }
 
@@ -61,8 +64,15 @@ impl PushState {
 // ── Shared helpers ──
 
 /// Update last_seen_at for a push client (no-op if uuid is empty)
-async fn update_last_seen(pool: &sqlx::SqlitePool, client_uuid: &str, user_id: i64, mode: Option<&str>) {
-    if client_uuid.is_empty() { return; }
+async fn update_last_seen(
+    pool: &sqlx::SqlitePool,
+    client_uuid: &str,
+    user_id: i64,
+    mode: Option<&str>,
+) {
+    if client_uuid.is_empty() {
+        return;
+    }
     let now = chrono::Utc::now().timestamp();
     let result = if let Some(m) = mode {
         sqlx::query("UPDATE push_clients SET last_seen_at = ?, connection_mode = ? WHERE uuid = ? AND user_id = ?")
@@ -83,16 +93,42 @@ async fn update_last_seen(pool: &sqlx::SqlitePool, client_uuid: &str, user_id: i
     result.ok();
 }
 
+/// Refuse a client uuid that belongs to a different account.
+///
+/// Registration already refuses to re-home a uuid, but the streaming routes subscribed to a
+/// broadcast channel keyed by uuid alone. A client left holding another account's uuid (for
+/// example after an account switch on the same device) would therefore receive that account's
+/// live SSE/WS messages even though its backlog query was scoped to its own user_id. An empty
+/// uuid is allowed: it means "all messages for this user" and cannot address another account.
+async fn ensure_client_owner(
+    pool: &sqlx::SqlitePool,
+    client_uuid: &str,
+    user_id: i64,
+) -> Result<(), AppError> {
+    if client_uuid.is_empty() {
+        return Ok(());
+    }
+    let owner: Option<(i64,)> = sqlx::query_as("SELECT user_id FROM push_clients WHERE uuid = ?")
+        .bind(client_uuid)
+        .fetch_optional(pool)
+        .await?;
+    match owner {
+        Some((owner_id,)) if owner_id != user_id => Err(AppError::Forbidden(
+            "push client uuid is registered to another user".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Check if user has "don't keep messages" policy (message_expiration == -1)
 pub async fn has_no_retention_policy(pool: &sqlx::SqlitePool, user_id: i64) -> bool {
-    let msg_expiry: Option<i64> = sqlx::query_scalar(
-        "SELECT message_expiration FROM user_settings WHERE user_id = ?"
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None)
-    .flatten();
+    let msg_expiry: Option<i64> =
+        sqlx::query_scalar("SELECT message_expiration FROM user_settings WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None)
+            .flatten();
     msg_expiry == Some(-1)
 }
 
@@ -109,10 +145,16 @@ pub fn router() -> Router<AppState> {
         .route("/api/user/push/ws", get(ws_handler))
         // Admin push client management (admin sees all, can delete any)
         .route("/api/admin/push/clients", get(admin_list_push_clients))
-        .route("/api/admin/push/clients/{uuid}", delete(admin_delete_push_client))
+        .route(
+            "/api/admin/push/clients/{uuid}",
+            delete(admin_delete_push_client),
+        )
         // User push client management (user sees own, can delete own)
         .route("/api/user/push/clients", get(user_list_push_clients))
-        .route("/api/user/push/clients/{uuid}", delete(user_delete_push_client))
+        .route(
+            "/api/user/push/clients/{uuid}",
+            delete(user_delete_push_client),
+        )
 }
 
 // ── Row type for push message queries ──
@@ -238,7 +280,10 @@ async fn register_client(
     auth: AuthUser,
     Json(req): Json<RegisterPushClientRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    let user_id: i64 = auth.claims.sub.parse()
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
 
     // Validate name
@@ -247,29 +292,64 @@ async fn register_client(
             return Err(AppError::BadRequest("name '*' is reserved".into()));
         }
         if name.len() > 100 {
-            return Err(AppError::BadRequest("name must be at most 100 characters".into()));
+            return Err(AppError::BadRequest(
+                "name must be at most 100 characters".into(),
+            ));
         }
+    }
+
+    // Trim accidental whitespace and bound the stored size. An explicit empty string still
+    // means "clear": that is how a client turns the server-side FCM token off.
+    let fcm_token = req.fcm_token.as_deref().map(str::trim);
+    if fcm_token.is_some_and(|token| token.len() > 4096) {
+        return Err(AppError::BadRequest(
+            "fcmToken must be at most 4096 characters".into(),
+        ));
     }
 
     let now = chrono::Utc::now().timestamp();
     let id = uuid::Uuid::new_v4().to_string();
+    // `os` is NOT NULL in the table but optional in the request schema, so older or
+    // non-standard clients that omit it used to fail the insert with a 500.
+    let device_os = req
+        .device_os
+        .as_deref()
+        .filter(|os| !os.is_empty())
+        .unwrap_or("unknown");
 
     // A uuid identifies a device; registration must never re-home a device that already
     // belongs to someone else (the uuid can leak via QR pairing, logs or backups). The
     // ON CONFLICT clause only updates rows owned by this same user; anything else is a
     // conflict we refuse rather than silently steal.
-    let existing_owner: Option<(i64,)> = sqlx::query_as("SELECT user_id FROM push_clients WHERE uuid = ?")
-        .bind(&req.uuid)
-        .fetch_optional(&state.pool)
-        .await?;
+    let existing_owner: Option<(i64,)> =
+        sqlx::query_as("SELECT user_id FROM push_clients WHERE uuid = ?")
+            .bind(&req.uuid)
+            .fetch_optional(&state.pool)
+            .await?;
     if let Some((owner_id,)) = existing_owner {
         if owner_id != user_id {
-            return Err(AppError::Forbidden("push client uuid is registered to another user".into()));
+            return Err(AppError::Forbidden(
+                "push client uuid is registered to another user".into(),
+            ));
         }
     }
 
+    let mut tx = state.pool.begin().await?;
+
+    // An FCM registration token identifies one app install, not one account. Clear it from
+    // every other row before storing it here, so a row left behind by an earlier account, a
+    // reinstall or a changed client UUID cannot keep shipping pushes to the same device
+    // (which would show one account's notifications in another account's app).
+    if let Some(token) = fcm_token.filter(|token| !token.is_empty()) {
+        sqlx::query("UPDATE push_clients SET fcm_token = NULL WHERE fcm_token = ? AND uuid <> ?")
+            .bind(token)
+            .bind(&req.uuid)
+            .execute(&mut *tx)
+            .await?;
+    }
+
     // Atomic upsert: insert or update on uuid conflict (owner-guarded as defense in depth)
-    sqlx::query(
+    let result = sqlx::query(
         r#"INSERT INTO push_clients (id, user_id, uuid, name, os, arch, desktop, app_version, fcm_token, last_seen_at, registered_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(uuid) DO UPDATE SET
@@ -283,7 +363,7 @@ async fn register_client(
                -- e.g. a desktop client or a JWT re-login), an empty string clears it (the
                -- client's "FCM disabled" toggle — the only way it can stop server pushes),
                -- anything else replaces it.
-               fcm_token = CASE WHEN excluded.fcm_token IS NULL THEN fcm_token ELSE excluded.fcm_token END,
+               fcm_token = CASE WHEN excluded.fcm_token IS NULL THEN fcm_token ELSE NULLIF(excluded.fcm_token, '') END,
                last_seen_at = excluded.last_seen_at,
                registered_at = excluded.registered_at
            WHERE push_clients.user_id = excluded.user_id"#,
@@ -292,17 +372,31 @@ async fn register_client(
     .bind(user_id)
     .bind(&req.uuid)
     .bind(&req.name)
-    .bind(&req.device_os)
+    .bind(device_os)
     .bind(&req.arch)
     .bind(&req.desktop)
     .bind(&req.app_version)
-    .bind(&req.fcm_token)
+    .bind(fcm_token)
     .bind(now)
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
 
-    Ok(Json(ApiResponse::ok(serde_json::json!({ "registered": true }))))
+    // The owner pre-check has a TOCTOU window; if another user claimed the UUID between the
+    // check and the upsert, the guarded UPDATE affects no rows. Report the conflict instead
+    // of claiming success without having registered anything.
+    if result.rows_affected() == 0 {
+        tx.rollback().await.ok();
+        return Err(AppError::Forbidden(
+            "push client uuid is registered to another user".into(),
+        ));
+    }
+
+    tx.commit().await?;
+
+    Ok(Json(ApiResponse::ok(
+        serde_json::json!({ "registered": true }),
+    )))
 }
 
 // ── update_client ──
@@ -312,24 +406,30 @@ async fn update_client(
     auth: AuthUser,
     Json(req): Json<UpdatePushClientRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    let user_id: i64 = auth.claims.sub.parse()
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
 
     // Use uuid from request body to identify the client
-    let uuid = req.uuid
+    let uuid = req
+        .uuid
         .ok_or_else(|| AppError::BadRequest("uuid is required".into()))?;
 
     // Verify the client belongs to this user
-    let owner: Option<(i64,)> = sqlx::query_as(
-        "SELECT user_id FROM push_clients WHERE uuid = ?",
-    )
-    .bind(&uuid)
-    .fetch_optional(&state.pool)
-    .await?;
+    let owner: Option<(i64,)> = sqlx::query_as("SELECT user_id FROM push_clients WHERE uuid = ?")
+        .bind(&uuid)
+        .fetch_optional(&state.pool)
+        .await?;
 
     match owner {
         Some((owner_id,)) if owner_id == user_id => {}
-        Some(_) => return Err(AppError::Forbidden("client does not belong to this user".into())),
+        Some(_) => {
+            return Err(AppError::Forbidden(
+                "client does not belong to this user".into(),
+            ))
+        }
         None => return Err(AppError::NotFound("push client not found".into())),
     }
 
@@ -341,12 +441,33 @@ async fn update_client(
             .await?;
     }
 
-    if let Some(ref fcm_token) = req.fcm_token {
-        sqlx::query("UPDATE push_clients SET fcm_token = ? WHERE uuid = ?")
-            .bind(fcm_token)
+    let fcm_token = req.fcm_token.as_deref().map(str::trim);
+    if fcm_token.is_some_and(|token| token.len() > 4096) {
+        return Err(AppError::BadRequest(
+            "fcmToken must be at most 4096 characters".into(),
+        ));
+    }
+    if let Some(token) = fcm_token {
+        let mut tx = state.pool.begin().await?;
+        // Same single-owner rule as register: a token may not stay attached to another client.
+        if !token.is_empty() {
+            sqlx::query(
+                "UPDATE push_clients SET fcm_token = NULL WHERE fcm_token = ? AND uuid <> ?",
+            )
+            .bind(token)
             .bind(&uuid)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
+        }
+        sqlx::query(
+            "UPDATE push_clients SET fcm_token = NULLIF(?, '') WHERE uuid = ? AND user_id = ?",
+        )
+        .bind(token)
+        .bind(&uuid)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
     }
 
     if req.desktop.is_some() || req.app_version.is_some() {
@@ -358,7 +479,9 @@ async fn update_client(
             .await?;
     }
 
-    Ok(Json(ApiResponse::ok(serde_json::json!({ "updated": true }))))
+    Ok(Json(ApiResponse::ok(
+        serde_json::json!({ "updated": true }),
+    )))
 }
 
 // ── ack_messages ──
@@ -368,7 +491,10 @@ async fn ack_messages(
     auth: AuthUser,
     Json(req): Json<AckPushRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    let user_id: i64 = auth.claims.sub.parse()
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
 
     // Update last_seen_at for the client
@@ -401,7 +527,7 @@ async fn ack_messages(
     // For each source message, check if all push_messages are delivered
     for source_id in &source_ids_to_check {
         let undelivered: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM push_messages WHERE source_message_id = ? AND delivered = 0"
+            "SELECT COUNT(*) FROM push_messages WHERE source_message_id = ? AND delivered = 0",
         )
         .bind(source_id)
         .fetch_one(&state.pool)
@@ -421,7 +547,9 @@ async fn ack_messages(
                     .execute(&state.pool)
                     .await
                     .ok();
-                tracing::info!("[push] Message {source_id} deleted after ACK (user policy: no retention)");
+                tracing::info!(
+                    "[push] Message {source_id} deleted after ACK (user policy: no retention)"
+                );
             } else {
                 // All push_messages for this source are delivered — update the original message
                 let now = chrono::Utc::now().timestamp();
@@ -435,7 +563,9 @@ async fn ack_messages(
         }
     }
 
-    Ok(Json(ApiResponse::ok(serde_json::json!({ "acked": req.message_ids.len() }))))
+    Ok(Json(ApiResponse::ok(
+        serde_json::json!({ "acked": req.message_ids.len() }),
+    )))
 }
 
 // ── poll_messages ──
@@ -451,7 +581,10 @@ async fn poll_messages(
     auth: AuthUser,
     axum::extract::Query(params): axum::extract::Query<PollParams>,
 ) -> Result<Json<ApiResponse<Vec<serde_json::Value>>>, AppError> {
-    let user_id: i64 = auth.claims.sub.parse()
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
     // Clamped to a positive bound: a negative limit reached SQLite as `LIMIT -1`, which
     // means "no limit" and let one request drain the whole table.
@@ -497,7 +630,10 @@ async fn extract_auth(
 
     // Try Authorization header first
     if let Some(auth_header) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(token) = auth_header.strip_prefix("Bearer ").or_else(|| auth_header.strip_prefix("bearer ")) {
+        if let Some(token) = auth_header
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_header.strip_prefix("bearer "))
+        {
             if let Ok(claims) = validate_token(token, &state.config.jwt_secret) {
                 return Ok(claims);
             }
@@ -510,7 +646,9 @@ async fn extract_auth(
         return Ok(claims);
     }
 
-    Err(AppError::Unauthorized("missing Authorization header or token query param".into()))
+    Err(AppError::Unauthorized(
+        "missing Authorization header or token query param".into(),
+    ))
 }
 
 // ── SSE stream (real-time via broadcast) ──
@@ -533,15 +671,24 @@ async fn stream_messages(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     // Authenticate: try Authorization header first, then ?token= query param
     let auth = extract_auth(&headers, &state, params.token.as_deref()).await?;
-    let user_id: i64 = auth.sub.parse()
+    let user_id: i64 = auth
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id in token".into()))?;
     let client_uuid = params.uuid.clone().unwrap_or_default();
     let pool = state.pool.clone();
     let push_state = state.push_state.clone();
 
+    // Validate before holding a connection slot or subscribing to the broadcast channel.
+    ensure_client_owner(&pool, &client_uuid, user_id).await?;
+
     // Hold one of the advertised connection slots for the lifetime of the stream; without
     // this the semaphore is decoration and a flood of SSE connections is unbounded.
-    let permit = state.connection_semaphore.clone().acquire_owned().await
+    let permit = state
+        .connection_semaphore
+        .clone()
+        .acquire_owned()
+        .await
         .map_err(|_| AppError::Internal("connection limit is closed".into()))?;
 
     // Update last_seen_at for the client
@@ -626,9 +773,13 @@ async fn ws_handler(
 ) -> Result<axum::response::Response, AppError> {
     // Authenticate: try Authorization header first, then ?token= query param
     let auth = extract_auth(&headers, &state, params.token.as_deref()).await?;
-    let user_id: i64 = auth.sub.parse()
+    let user_id: i64 = auth
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id in token".into()))?;
     let client_uuid = params.uuid.clone().unwrap_or_default();
+    // Same check as SSE: a uuid owned by another account must not subscribe to its broadcasts.
+    ensure_client_owner(&state.pool, &client_uuid, user_id).await?;
     Ok(ws.on_upgrade(move |socket| handle_ws(socket, user_id, client_uuid, state)))
 }
 
@@ -647,7 +798,13 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
 
     // Send connected event
     let connected = serde_json::json!({"event": "connected", "data": {"connected": true}});
-    if socket.send(Message::Text(serde_json::to_string(&connected).unwrap_or_default().into())).await.is_err() {
+    if socket
+        .send(Message::Text(
+            serde_json::to_string(&connected).unwrap_or_default().into(),
+        ))
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -664,7 +821,8 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
     let mut after_rowid: i64 = 0;
     let mut rounds = 0u32;
     loop {
-        let (batch, next_rowid) = fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid).await;
+        let (batch, next_rowid) =
+            fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid).await;
         if batch.is_empty() {
             break;
         }
@@ -672,12 +830,21 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
         rounds += 1;
         let has_more = batch.len() as i64 == BACKLOG_BATCH_LIMIT;
 
-        let messages: Vec<serde_json::Value> = batch.iter().map(|r| {
-            seen.insert(r.id.clone());
-            r.to_json()
-        }).collect();
+        let messages: Vec<serde_json::Value> = batch
+            .iter()
+            .map(|r| {
+                seen.insert(r.id.clone());
+                r.to_json()
+            })
+            .collect();
         let wrapper = serde_json::json!({"data": messages, "hasMore": has_more});
-        if socket.send(Message::Text(serde_json::to_string(&wrapper).unwrap_or_default().into())).await.is_err() {
+        if socket
+            .send(Message::Text(
+                serde_json::to_string(&wrapper).unwrap_or_default().into(),
+            ))
+            .await
+            .is_err()
+        {
             tracing::info!("[ws] Client disconnected (user_id={user_id})");
             return;
         }
@@ -752,7 +919,10 @@ async fn user_list_push_clients(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
-    let user_id: i64 = auth.claims.sub.parse()
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
 
     let rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, i64, i64)> =
@@ -783,23 +953,44 @@ async fn user_delete_push_client(
     auth: AuthUser,
     Path(uuid): Path<String>,
 ) -> Result<Json<ApiResponse<()>>, AppError> {
-    let user_id: i64 = auth.claims.sub.parse()
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
+
+    let mut tx = state.pool.begin().await?;
 
     let result = sqlx::query("DELETE FROM push_clients WHERE uuid = ? AND user_id = ?")
         .bind(&uuid)
         .bind(user_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
 
     if result.rows_affected() == 0 {
+        tx.rollback().await.ok();
         return Err(AppError::NotFound("push client not found".into()));
     }
+
+    // Undelivered rows for a client that no longer exists would otherwise linger until the
+    // 30-day cleanup, and the UUID is deterministic — a reinstall could inherit the previous
+    // install's backlog and replay it as if it had just arrived.
+    sqlx::query(
+        "DELETE FROM push_messages WHERE client_uuid = ? AND user_id = ? AND delivered = 0",
+    )
+    .bind(&uuid)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
 
     Ok(Json(ApiResponse::success()))
 }
 
-async fn list_push_clients_inner(state: &AppState) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+async fn list_push_clients_inner(
+    state: &AppState,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
     let rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, i64, i64)> =
         sqlx::query_as(
             "SELECT id, uuid, user_id, name, os, arch, desktop, app_version, connection_mode, last_seen_at, registered_at \
@@ -811,34 +1002,65 @@ async fn list_push_clients_inner(state: &AppState) -> Result<Json<ApiResponse<se
     Ok(Json(ApiResponse::ok(push_clients_to_json(rows))))
 }
 
-async fn delete_push_client_inner(state: &AppState, uuid: &str) -> Result<Json<ApiResponse<()>>, AppError> {
+async fn delete_push_client_inner(
+    state: &AppState,
+    uuid: &str,
+) -> Result<Json<ApiResponse<()>>, AppError> {
+    let mut tx = state.pool.begin().await?;
+
     let result = sqlx::query("DELETE FROM push_clients WHERE uuid = ?")
         .bind(uuid)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
 
     if result.rows_affected() == 0 {
+        tx.rollback().await.ok();
         return Err(AppError::NotFound("push client not found".into()));
     }
+
+    // Remove the now-orphaned backlog as well; see user_delete_push_client.
+    sqlx::query("DELETE FROM push_messages WHERE client_uuid = ? AND delivered = 0")
+        .bind(uuid)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
 
     Ok(Json(ApiResponse::success()))
 }
 
-fn push_clients_to_json(rows: Vec<(String, String, i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, i64, i64)>) -> serde_json::Value {
-    let clients: Vec<serde_json::Value> = rows.into_iter().map(|r| {
-        serde_json::json!({
-            "id": r.0,
-            "uuid": r.1,
-            "userId": r.2,
-            "name": r.3,
-            "os": r.4,
-            "arch": r.5,
-            "desktop": r.6,
-            "appVersion": r.7,
-            "connectionMode": r.8,
-            "lastSeenAt": r.9,
-            "registeredAt": r.10,
+fn push_clients_to_json(
+    rows: Vec<(
+        String,
+        String,
+        i64,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+    )>,
+) -> serde_json::Value {
+    let clients: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.0,
+                "uuid": r.1,
+                "userId": r.2,
+                "name": r.3,
+                "os": r.4,
+                "arch": r.5,
+                "desktop": r.6,
+                "appVersion": r.7,
+                "connectionMode": r.8,
+                "lastSeenAt": r.9,
+                "registeredAt": r.10,
+            })
         })
-    }).collect();
+        .collect();
     serde_json::json!(clients)
 }

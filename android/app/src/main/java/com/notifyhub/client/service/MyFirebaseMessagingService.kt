@@ -50,7 +50,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
      */
     override fun onNewToken(token: String) {
         AppLogger.d(TAG, "FCM token refreshed")
-        FcmSync.syncNow(this)
+        // Upload the token Firebase just issued, rather than re-fetching it: the fetch can still
+        // return the previous token and lose the rotation.
+        FcmSync.onTokenRefreshed(this, token)
     }
 
     /**
@@ -59,6 +61,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
      */
     override fun onMessageReceived(message: RemoteMessage) {
         AppLogger.d(TAG, "FCM message received from: ${message.from}")
+
+        // No active account must mean no notifications. Checking only the FCM toggle let the
+        // account the user had just logged out of keep displaying messages until reconfigured.
+        val config = ConfigStore.load(this)
+        if (config.jwtToken.isBlank() || config.serverUrl.isBlank()) {
+            AppLogger.i(TAG, "No active account, ignoring FCM message")
+            return
+        }
 
         if (!ConfigStore.isFcmEnabled(this)) {
             AppLogger.i(TAG, "FCM disabled in settings, ignoring message")
@@ -74,6 +84,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         AppLogger.d(TAG, "FCM data keys: ${data.keys}")
 
         val msgId = data["id"] ?: return
+        // The server addresses a specific client registration. A payload for a different uuid
+        // belongs to the account this device has since left (or an older registration); showing
+        // it would mix one account's messages into another's.
+        val payloadUuid = data["clientUuid"]
+        if (!payloadUuid.isNullOrBlank() && payloadUuid != config.clientUuid) {
+            AppLogger.w(TAG, "Ignoring FCM message for a different client registration")
+            return
+        }
         val title = data["title"] ?: "NotifyHub"
         val body = data["body"] ?: ""
         val level = data["level"] ?: "info"
@@ -94,10 +112,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         // Save to local database and always ACK to prevent server retries
         scope.launch {
             try {
-                val config = ConfigStore.load(this@MyFirebaseMessagingService)
                 val pushMsg = PushMessage(
                     id = msgId,
-                    clientUuid = config.clientUuid,
+                    clientUuid = payloadUuid?.takeIf { it.isNotBlank() } ?: config.clientUuid,
                     title = title,
                     body = body,
                     level = level,
@@ -135,13 +152,13 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 // pipeline trusts its callers to pre-filter duplicates).
                 if (newMessages.isEmpty()) {
                     AppLogger.d(TAG, "FCM message was a duplicate, nothing to notify")
-                } else if (PollService.isRunning) {
-                    AppLogger.d(TAG, "PollService is running, enqueuing message into debounce pipeline")
-                    PollService.enqueueMessages(newMessages)
+                } else if (PollService.enqueueMessages(newMessages)) {
+                    AppLogger.d(TAG, "PollService is running, enqueued message into debounce pipeline")
                 } else {
-                    // The shared dispatcher, which consults the mute setting. This fallback used to
-                    // post regardless of it — precisely when FCM is the only delivery channel.
-                    AppLogger.d(TAG, "PollService not running, dispatching notification directly")
+                    // The service may stop between isRunning and the enqueue; the old code checked
+                    // only isRunning and then silently dropped the message when the instance had
+                    // already gone, so no notification appeared at all.
+                    AppLogger.d(TAG, "PollService not accepting messages, dispatching directly")
                     for (msg in newMessages) {
                         NotificationDispatcher.dispatch(this@MyFirebaseMessagingService, msg)
                     }

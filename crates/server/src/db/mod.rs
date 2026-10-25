@@ -110,5 +110,36 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             .await?;
     }
 
+    // One push row per (source message, client). A worker that crashed after inserting rows but
+    // before marking the message sent used to re-process it and insert a second row with a fresh
+    // id, so the client showed the same notification once per delivery path. Remove historical
+    // duplicates first: CREATE UNIQUE INDEX fails if any remain.
+    let has_push_uniqueness: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_push_messages_source_client'"
+    )
+    .fetch_one(pool)
+    .await? > 0;
+
+    if !has_push_uniqueness {
+        tracing::info!("[db] Enforcing one push_messages row per (source_message_id, client_uuid)...");
+        sqlx::raw_sql(
+            r#"
+            DELETE FROM push_messages
+            WHERE source_message_id IS NOT NULL
+              AND rowid NOT IN (
+                  SELECT COALESCE(
+                      MIN(CASE WHEN delivered = 1 THEN rowid END),
+                      MIN(rowid))
+                  FROM push_messages
+                  WHERE source_message_id IS NOT NULL
+                  GROUP BY source_message_id, client_uuid);
+            CREATE UNIQUE INDEX idx_push_messages_source_client
+                ON push_messages (source_message_id, client_uuid);
+            "#,
+        )
+        .execute(pool)
+        .await?;
+    }
+
     Ok(())
 }

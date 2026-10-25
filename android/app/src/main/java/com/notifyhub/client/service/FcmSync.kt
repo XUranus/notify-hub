@@ -3,13 +3,17 @@ package com.notifyhub.client.service
 import android.content.Context
 import com.google.firebase.messaging.FirebaseMessaging
 import com.notifyhub.client.data.ApiClient
+import com.notifyhub.client.data.ApiClient.RegisterResult
 import com.notifyhub.client.data.AppLogger
+import com.notifyhub.client.data.ClientConfig
 import com.notifyhub.client.data.ConfigStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -25,11 +29,27 @@ import kotlinx.coroutines.withTimeoutOrNull
 object FcmSync {
     private const val TAG = "FcmSync"
 
+    private const val ATTEMPTS = 3
+    private const val RETRY_DELAY_MS = 2000L
+
+    /** Rounds for a manual toggle sync, which may need a fresh token from Firebase. */
+    private const val SYNC_ATTEMPTS = 2
+
     // Same ceiling as the settings dropdown's most patient option; this runs off the UI
     // thread and off the service's connection scope, so a slow fetch stalls nothing else.
-    private const val TOKEN_TIMEOUT_MS = 5000L
+    private const val TOKEN_TIMEOUT_FALLBACK_MS = 5000L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /**
+     * Serializes every server-side token update.
+     *
+     * The settings toggle, an onNewToken rotation and PollService's startup registration used
+     * to run as independent coroutines. With a quick on/off, the "on" could read the old
+     * preference and upload a token after the "off" had already cleared it — leaving FCM
+     * delivering to a device whose user had just disabled it.
+     */
+    private val mutex = Mutex()
 
     /**
      * Register with retries. This is a one-shot POST on a fresh connection: on networks with
@@ -40,15 +60,94 @@ object FcmSync {
      */
     private suspend fun registerWithRetry(
         api: ApiClient,
-        config: com.notifyhub.client.data.ClientConfig,
+        config: ClientConfig,
         fcmToken: String? = null,
         clearFcmToken: Boolean = false,
-    ): Boolean {
-        repeat(3) { attempt ->
-            if (attempt > 0) delay(2000L)
-            if (api.register(config.clientUuid, config.clientName, fcmToken, clearFcmToken)) return true
+    ): RegisterResult {
+        var last = RegisterResult.FAILED
+        repeat(ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(RETRY_DELAY_MS)
+            last = api.registerDetailed(config.clientUuid, config.clientName, fcmToken, clearFcmToken)
+            // FORBIDDEN and UNAUTHORIZED are answers, not transient failures: retrying the same
+            // uuid/token cannot change them.
+            if (last == RegisterResult.OK || last == RegisterResult.FORBIDDEN || last == RegisterResult.UNAUTHORIZED) {
+                return last
+            }
         }
-        return false
+        return last
+    }
+
+    private suspend fun fetchToken(context: Context): String? {
+        val timeout = ConfigStore.getFcmTokenTimeout(context).coerceAtLeast(1000L)
+        return try {
+            withTimeoutOrNull(timeout) { FirebaseMessaging.getInstance().token.await() }
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "FCM token fetch failed (Firebase may be unconfigured): ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Apply the current FCM preference to the server. Must be called while holding [mutex].
+     */
+    private suspend fun syncLocked(
+        context: Context,
+        api: ApiClient,
+        config: ClientConfig,
+        deleteLocalTokenWhenDisabled: Boolean,
+    ): RegisterResult {
+        if (ConfigStore.isFcmEnabled(context)) {
+            val token = fetchToken(context)
+            if (token.isNullOrBlank()) {
+                // No token to upload. Leave the stored one alone rather than clearing it: the
+                // user just asked for FCM, so removing it would be the opposite of the request.
+                AppLogger.w(TAG, "No FCM token available, leaving server token unchanged")
+                return RegisterResult.FAILED
+            }
+            return registerWithRetry(api, config, fcmToken = token)
+        }
+
+        // Delete the local token too when this is the settings toggle, so FCM stops waking the
+        // process at all instead of delivering messages the disabled-guard discards.
+        if (deleteLocalTokenWhenDisabled) {
+            try {
+                val timeout = ConfigStore.getFcmTokenTimeout(context).coerceAtLeast(1000L)
+                withTimeoutOrNull(timeout) { FirebaseMessaging.getInstance().deleteToken().await() }
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "FCM local token delete failed (continuing with server clear): ${e.message}")
+            }
+        }
+        return registerWithRetry(api, config, clearFcmToken = true)
+    }
+
+    /**
+     * Register this install using the FCM preference in force at the moment the lock is taken,
+     * rotating the client uuid once if the server says it belongs to another account.
+     *
+     * PollService calls this instead of doing its own registration, so a toggle that happens
+     * while the service is starting cannot be overwritten by the service's older view of the
+     * preference. Returns the config in force afterwards: the uuid may have changed.
+     */
+    suspend fun syncWithUuidRecovery(
+        context: Context,
+        config: ClientConfig,
+        deleteLocalTokenWhenDisabled: Boolean = false,
+    ): Pair<ClientConfig, RegisterResult> = mutex.withLock {
+        val appContext = context.applicationContext
+        var effective = config
+        var api = ApiClient(effective.serverUrl, effective.jwtToken)
+        var result = syncLocked(appContext, api, effective, deleteLocalTokenWhenDisabled)
+
+        if (result == RegisterResult.FORBIDDEN) {
+            // The uuid was claimed by a previous account (or a reinstall preserved it). A fresh
+            // uuid gives this account its own registration; the old row keeps its own token and
+            // will be cleared by its owner's logout or by an FCM UNREGISTERED response.
+            effective = effective.copy(clientUuid = ConfigStore.rotateClientUuid(appContext))
+            api = ApiClient(effective.serverUrl, effective.jwtToken)
+            result = syncLocked(appContext, api, effective, deleteLocalTokenWhenDisabled)
+        }
+
+        effective to result
     }
 
     /** Fire-and-forget: upload a token when FCM is enabled, clear the stored one when disabled. */
@@ -60,41 +159,107 @@ object FcmSync {
                 AppLogger.w(TAG, "Cannot sync FCM state: not configured")
                 return@launch
             }
-            val api = ApiClient(config.serverUrl, config.jwtToken)
-            if (ConfigStore.isFcmEnabled(appContext)) {
-                enable(api, config)
-            } else {
-                disable(appContext, api, config)
+            var effective = config
+            var result = RegisterResult.FAILED
+            // Two rounds: enabling FCM right after disabling it forces Firebase to fetch a brand
+            // new token, which can outlast the configured fetch timeout. One immediate failure
+            // used to leave the UI showing "on" while the server held no token at all.
+            for (attempt in 1..SYNC_ATTEMPTS) {
+                if (attempt > 1) delay(RETRY_DELAY_MS)
+                val (cfg, res) = syncWithUuidRecovery(
+                    appContext,
+                    effective,
+                    deleteLocalTokenWhenDisabled = true,
+                )
+                effective = cfg
+                result = res
+                if (res != RegisterResult.FAILED) break
+            }
+            val rotated = effective.clientUuid != config.clientUuid
+            AppLogger.i(
+                TAG,
+                "FCM state synced (enabled=${ConfigStore.isFcmEnabled(appContext)}, " +
+                    "uuid=${if (rotated) "rotated" else "unchanged"}, " +
+                    "result=$result)"
+            )
+            if (rotated) PollService.onClientUuidRotated()
+        }
+    }
+
+    /**
+     * A token was rotated by Firebase. Upload exactly this token rather than re-fetching it:
+     * the fetch can still return the previous one, and an "off" state must clear the server
+     * rather than let a rotation resurrect delivery.
+     */
+    fun onTokenRefreshed(context: Context, token: String) {
+        if (token.isBlank()) return
+        scope.launch {
+            val appContext = context.applicationContext
+            var rotated = false
+            mutex.withLock {
+                var config = ConfigStore.load(appContext)
+                if (config.jwtToken.isBlank() || config.serverUrl.isBlank()) {
+                    AppLogger.w(TAG, "Token rotated while logged out; not uploading")
+                    return@withLock
+                }
+                val enabled = ConfigStore.isFcmEnabled(appContext)
+                suspend fun upload(cfg: ClientConfig): RegisterResult {
+                    val api = ApiClient(cfg.serverUrl, cfg.jwtToken)
+                    return if (enabled) {
+                        registerWithRetry(api, cfg, fcmToken = token)
+                    } else {
+                        // The old flow uploaded rotations unconditionally, silently turning FCM
+                        // back on server-side for a user who had disabled it.
+                        registerWithRetry(api, cfg, clearFcmToken = true)
+                    }
+                }
+
+                var result = upload(config)
+                if (result == RegisterResult.FORBIDDEN) {
+                    // Same recovery as the other registration paths; without it this install
+                    // could never upload again after an account switch.
+                    config = config.copy(clientUuid = ConfigStore.rotateClientUuid(appContext))
+                    rotated = true
+                    result = upload(config)
+                }
+                AppLogger.i(TAG, "FCM token rotation synced (enabled=$enabled, result=$result)")
+            }
+            // The live stream is still subscribed under the old uuid; reconnect under the new one.
+            if (rotated) PollService.onClientUuidRotated()
+        }
+    }
+
+    /**
+     * Detach this device from the account that is logging out.
+     *
+     * The captured config is read synchronously before the caller clears the JWT, so the
+     * request still authenticates. Deleting the local FCM token is the backstop: if the server
+     * call fails (offline logout), Google answers UNREGISTERED for this token and the worker
+     * clears it — the old account can no longer push to this device in the meantime.
+     */
+    fun onLogout(context: Context) {
+        val appContext = context.applicationContext
+        val config = ConfigStore.load(appContext)
+        scope.launch {
+            mutex.withLock {
+                // Stop local delivery first: this does not need a working network, so the device
+                // is detached even if the server is unreachable for the rest of the logout.
+                try {
+                    withTimeoutOrNull(TOKEN_TIMEOUT_FALLBACK_MS) {
+                        FirebaseMessaging.getInstance().deleteToken().await()
+                    }
+                } catch (e: Exception) {
+                    AppLogger.w(TAG, "FCM token delete on logout failed: ${e.message}")
+                }
+                if (config.serverUrl.isNotBlank() && config.jwtToken.isNotBlank()) {
+                    val api = ApiClient(config.serverUrl, config.jwtToken)
+                    if (!api.deleteClient(config.clientUuid)) {
+                        // Best effort: at least detach the token from the account.
+                        registerWithRetry(api, config, clearFcmToken = true)
+                    }
+                }
+                AppLogger.i(TAG, "FCM detached on logout")
             }
         }
-    }
-
-    private suspend fun enable(api: ApiClient, config: com.notifyhub.client.data.ClientConfig) {
-        val token = try {
-            withTimeoutOrNull(TOKEN_TIMEOUT_MS) { FirebaseMessaging.getInstance().token.await() }
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "FCM token fetch failed (Firebase may be unconfigured): ${e.message}")
-            null
-        }
-        if (token.isNullOrBlank()) {
-            // No token to upload — leave the stored one alone rather than clearing it: the
-            // user just asked for FCM, so removing it would be the opposite of the request.
-            AppLogger.w(TAG, "No FCM token available, leaving server token unchanged")
-            return
-        }
-        val ok = registerWithRetry(api, config, fcmToken = token)
-        AppLogger.i(TAG, if (ok) "FCM token uploaded" else "FCM token upload failed")
-    }
-
-    private suspend fun disable(context: Context, api: ApiClient, config: com.notifyhub.client.data.ClientConfig) {
-        // Delete the local token too, so FCM stops waking the process at all instead of
-        // delivering messages the disabled-guard in MyFirebaseMessagingService discards.
-        try {
-            withTimeoutOrNull(TOKEN_TIMEOUT_MS) { FirebaseMessaging.getInstance().deleteToken().await() }
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "FCM local token delete failed (continuing with server clear): ${e.message}")
-        }
-        val ok = registerWithRetry(api, config, clearFcmToken = true)
-        AppLogger.i(TAG, if (ok) "Server FCM token cleared" else "Server FCM token clear failed")
     }
 }

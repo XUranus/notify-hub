@@ -118,6 +118,20 @@ object ConfigStore {
         prefs(context).edit().putString(KEY_JWT_TOKEN, sealSecret(jwtToken)).apply()
     }
 
+    /**
+     * Replace this install's client uuid with a fresh one.
+     *
+     * The uuid is the device's server-side identity, and the server refuses to move an existing
+     * uuid to another account. Rotating lets a new account register cleanly instead of every
+     * register returning 403 while the rest of the connection works.
+     */
+    fun rotateClientUuid(context: Context): String {
+        val uuid = java.util.UUID.randomUUID().toString()
+        prefs(context).edit().putString(KEY_CLIENT_UUID, uuid).apply()
+        AppLogger.i("ConfigStore", "Client UUID rotated")
+        return uuid
+    }
+
     fun clearJwt(context: Context) {
         // Save username for auto-fill on next login
         val savedUsername = prefs(context).getString(KEY_USERNAME, "") ?: ""

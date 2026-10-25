@@ -986,6 +986,10 @@ fun SettingsScreen(
                     text = { Text(i18n("logout_confirm")) },
                     confirmButton = {
                         TextButton(onClick = {
+                            // Detach FCM before clearJwt() wipes the credentials: otherwise the
+                            // server kept this device as a push target for the account being
+                            // left, and its notifications kept appearing after logout.
+                            FcmSync.onLogout(context)
                             ConfigStore.clearJwt(context)
                             showLogoutConfirm = false
                             onLogout()

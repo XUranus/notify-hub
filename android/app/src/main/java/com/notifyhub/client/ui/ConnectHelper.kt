@@ -17,6 +17,28 @@ object ConnectHelper {
     private const val TAG = "ConnectHelper"
 
     /**
+     * Register with this install's uuid, rotating it once if the server says it belongs to
+     * another account. The deterministic device uuid survives re-installs, so logging in as a
+     * different user on the same device used to hit 403 forever with no way forward.
+     * Returns the uuid that was actually registered and whether registration succeeded.
+     */
+    private fun registerWithUuidRecovery(
+        context: Context,
+        api: ApiClient,
+        clientUuid: String,
+        clientName: String,
+    ): Pair<String, Boolean> {
+        var uuid = clientUuid
+        var result = api.registerDetailed(uuid, clientName)
+        if (result == ApiClient.RegisterResult.FORBIDDEN) {
+            AppLogger.w(TAG, "Uuid belongs to another account, rotating and retrying")
+            uuid = ConfigStore.rotateClientUuid(context)
+            result = api.registerDetailed(uuid, clientName)
+        }
+        return uuid to (result == ApiClient.RegisterResult.OK)
+    }
+
+    /**
      * Connect via JWT (from QR code): register with existing JWT, save config.
      */
     fun connectWithJwt(
@@ -32,7 +54,7 @@ object ConnectHelper {
             try {
                 AppLogger.d(TAG, "connectWithJwt: registering...")
                 val api = ApiClient(serverUrl, jwt)
-                val registered = api.register(clientUuid, clientName)
+                val (registeredUuid, registered) = registerWithUuidRecovery(context, api, clientUuid, clientName)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     if (registered) {
                         val newConfig = ClientConfig(
@@ -40,7 +62,7 @@ object ConnectHelper {
                             username = "",
                             password = "",
                             jwtToken = jwt,
-                            clientUuid = clientUuid,
+                            clientUuid = registeredUuid,
                             clientName = clientName
                         )
                         ConfigStore.save(context, newConfig)
@@ -83,10 +105,10 @@ object ConnectHelper {
                 }
                 val jwt = loginResult.getOrThrow()
                 val api = ApiClient(serverUrl, jwt)
-                val registered = api.register(clientUuid, clientName)
+                val (registeredUuid, registered) = registerWithUuidRecovery(context, api, clientUuid, clientName)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     if (registered) {
-                        val newConfig = ClientConfig(serverUrl, username, password, jwt, clientUuid, clientName)
+                        val newConfig = ClientConfig(serverUrl, username, password, jwt, registeredUuid, clientName)
                         ConfigStore.save(context, newConfig)
                         onSuccess(newConfig)
                     } else {

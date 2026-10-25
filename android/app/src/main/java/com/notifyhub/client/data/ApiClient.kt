@@ -89,7 +89,22 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         }
     }
 
-    fun register(uuid: String, name: String, fcmToken: String? = null, clearFcmToken: Boolean = false): Boolean {
+    fun register(uuid: String, name: String, fcmToken: String? = null, clearFcmToken: Boolean = false): Boolean =
+        registerDetailed(uuid, name, fcmToken, clearFcmToken) == RegisterResult.OK
+
+    /**
+     * Register and report why it failed.
+     *
+     * A 403 means the server already has this uuid under another account; callers rotate the
+     * uuid and retry instead of treating it as a transient network failure (which used to leave
+     * the app permanently unable to register while every connection appeared to work).
+     */
+    fun registerDetailed(
+        uuid: String,
+        name: String,
+        fcmToken: String? = null,
+        clearFcmToken: Boolean = false,
+    ): RegisterResult {
         val arch = (System.getProperty("os.arch") as? String) ?: "arm64"
         val payload = mutableMapOf<String, Any>(
             "uuid" to uuid,
@@ -118,18 +133,56 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
 
         return try {
             client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    AppLogger.w(TAG, "Register failed: ${resp.code}")
-                } else {
-                    AppLogger.i(TAG, "Client registered")
+                when {
+                    resp.isSuccessful -> {
+                        AppLogger.i(TAG, "Client registered")
+                        RegisterResult.OK
+                    }
+                    resp.code == 403 -> {
+                        AppLogger.w(TAG, "Register forbidden: uuid belongs to another account")
+                        RegisterResult.FORBIDDEN
+                    }
+                    resp.code == 401 -> {
+                        AppLogger.w(TAG, "Register unauthorized: JWT expired")
+                        RegisterResult.UNAUTHORIZED
+                    }
+                    else -> {
+                        AppLogger.w(TAG, "Register failed: ${resp.code}")
+                        RegisterResult.FAILED
+                    }
                 }
-                resp.isSuccessful
             }
         } catch (e: Exception) {
             AppLogger.e(TAG, "Register error", e)
+            RegisterResult.FAILED
+        }
+    }
+
+    /**
+     * Remove this install's server-side registration, including its undelivered backlog.
+     * Called on logout so the account being left cannot keep the device as a push target.
+     */
+    fun deleteClient(uuid: String): Boolean {
+        val request = Request.Builder()
+            .url("${serverUrl.trimEnd('/')}/api/user/push/clients/$uuid")
+            .delete()
+            .header("Authorization", "Bearer $jwtToken")
+            .build()
+
+        return try {
+            client.newCall(request).execute().use { resp ->
+                // 404 is success for this purpose: the row is already gone.
+                val ok = resp.isSuccessful || resp.code == 404
+                if (!ok) AppLogger.w(TAG, "Delete client failed: ${resp.code}")
+                ok
+            }
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Delete client error", e)
             false
         }
     }
+
+    enum class RegisterResult { OK, FORBIDDEN, UNAUTHORIZED, FAILED }
 
     fun updateClient(uuid: String, name: String): Boolean {
         val body = gson.toJson(mapOf(

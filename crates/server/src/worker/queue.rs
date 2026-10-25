@@ -309,16 +309,35 @@ async fn create_push_messages(
         tracing::debug!("[worker] FCM is configured, will attempt push delivery");
     }
 
-    // Generate push IDs upfront to avoid borrow issues
-    let push_ids: Vec<String> = clients.iter().map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    // Persist every row before notifying anyone, so a client that reacts to the live event can
+    // always find (and acknowledge) the row it was told about. A reclaimed message can be
+    // processed twice after a crash, so reuse the id already stored for this client instead of
+    // generating a new one: both passes then address the same row and the client's id-based
+    // dedupe suppresses the duplicate across FCM and SSE/WS.
+    let mut push_ids: Vec<String> = Vec::with_capacity(clients.len());
+    for (client_uuid, _) in clients.iter() {
+        let mut push_id = match sqlx::query_as::<_, (String,)>(
+            "SELECT id FROM push_messages WHERE source_message_id = ? AND client_uuid = ?",
+        )
+        .bind(source_message_id)
+        .bind(client_uuid)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(Some((existing,))) => existing,
+            Ok(None) => uuid::Uuid::new_v4().to_string(),
+            Err(e) => {
+                tracing::warn!("[worker] Failed to look up existing push_message for {client_uuid}: {e}");
+                uuid::Uuid::new_v4().to_string()
+            }
+        };
 
-    // Insert push messages one by one (more reliable than batch for SQLite)
-    for (i, (client_uuid, fcm_token)) in clients.iter().enumerate() {
         let result = sqlx::query(
             r#"INSERT INTO push_messages (id, user_id, client_uuid, source_message_id, title, body, level, delivered, created_at, tags, priority, url, attachment, format, topic_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(source_message_id, client_uuid) DO NOTHING"#
         )
-        .bind(&push_ids[i])
+        .bind(&push_id)
         .bind(user_id)
         .bind(client_uuid)
         .bind(source_message_id)
@@ -338,66 +357,33 @@ async fn create_push_messages(
         .execute(pool)
         .await;
 
-        if let Err(e) = result {
-            tracing::error!("[worker] Failed to create push_message for client {client_uuid}: {e}");
-        }
-
-        // Send FCM data message if token is available
-        if let (Some(ref fcm_cfg), Some(token)) = (&fcm_json, fcm_token) {
-            if !token.is_empty() {
-                let mut data = std::collections::HashMap::new();
-                data.insert("id".to_string(), push_ids[i].clone());
-                data.insert("title".to_string(), title.to_string());
-                data.insert("body".to_string(), body.to_string());
-                data.insert("level".to_string(), level.to_string());
-                data.insert("tags".to_string(), tags_str.to_string());
-                data.insert("priority".to_string(), priority.to_string());
-                // The send time, so the client can show when a message was sent rather than when
-                // it happened to be received — no delivery path carried a timestamp before this.
-                data.insert("createdAt".to_string(), rfc3339(created_at));
-                data.insert("url".to_string(), url.clone().unwrap_or_default());
-                data.insert("attachment".to_string(), attachment.clone().unwrap_or_default());
-                data.insert("format".to_string(), format.to_string());
-                data.insert("topicId".to_string(), topic_id.clone().unwrap_or_default());
-                data.insert("topicName".to_string(), topic_name.clone().unwrap_or_default());
-                data.insert("topicDisplayName".to_string(), topic_display_name.clone().unwrap_or_default());
-                data.insert("topicDescription".to_string(), topic_description.clone().unwrap_or_default());
-                data.insert("topicIcon".to_string(), topic_icon.clone().unwrap_or_default());
-
-                match channels::send_fcm(fcm_cfg, token, data).await {
-                    Ok(_) => tracing::debug!("[worker] FCM sent to {}", client_uuid),
-                    Err(e) => {
-                        let err = e.to_string();
-                        if channels::is_fcm_token_invalid(&err) {
-                            // Google says this registration no longer exists. Keeping it would
-                            // make every future push fail the same way; clear it so the next
-                            // register/onNewToken from the client installs a fresh one.
-                            tracing::warn!(
-                                "[worker] FCM token for {} is dead, clearing it: {err}",
-                                client_uuid
-                            );
-                            if let Err(db_err) = sqlx::query(
-                                "UPDATE push_clients SET fcm_token = NULL WHERE uuid = ?",
-                            )
-                            .bind(client_uuid)
-                            .execute(pool)
-                            .await
-                            {
-                                tracing::warn!(
-                                    "[worker] Failed to clear dead FCM token for {}: {db_err}",
-                                    client_uuid
-                                );
-                            }
-                        } else {
-                            tracing::warn!("[worker] FCM failed for {}: {err}", client_uuid);
-                        }
-                    }
+        match result {
+            Ok(done) if done.rows_affected() == 0 => {
+                // Another pass inserted the row between the lookup and the insert. Address the
+                // stored id, otherwise the live event and the FCM payload carry an id that
+                // cannot be found (or acknowledged) on the client.
+                if let Ok(Some((existing,))) = sqlx::query_as::<_, (String,)>(
+                    "SELECT id FROM push_messages WHERE source_message_id = ? AND client_uuid = ?",
+                )
+                .bind(source_message_id)
+                .bind(client_uuid)
+                .fetch_optional(pool)
+                .await
+                {
+                    push_id = existing;
                 }
             }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("[worker] Failed to create push_message for client {client_uuid}: {e}");
+            }
         }
+        push_ids.push(push_id);
     }
 
-    // Notify connected clients in real-time via SSE/WS
+    // Notify connected clients in real-time via SSE/WS first. This used to happen after the FCM
+    // loop, so a slow provider delayed live delivery to clients that were already connected and
+    // needed no FCM at all.
     for (i, (client_uuid, _)) in clients.iter().enumerate() {
         let msg = serde_json::json!({
             "id": push_ids[i],
@@ -419,5 +405,105 @@ async fn create_push_messages(
             "topicIcon": topic_icon,
         });
         push_state.notify(client_uuid, msg).await;
+    }
+
+    // Then attempt FCM for every client holding a token, including ones with a live SSE/WS
+    // stream: the extra copy is deduplicated on the client by push id, and it covers a stream
+    // that looks connected to the server but is already dead on the device. Offline delivery is
+    // best effort: a failure must not affect the row that was already stored and broadcast.
+    let Some(fcm_cfg) = fcm_json else { return };
+
+    for (i, (client_uuid, fcm_token)) in clients.iter().enumerate() {
+        let Some(token) = fcm_token.as_deref().filter(|token| !token.is_empty()) else {
+            continue;
+        };
+
+        // Data-only payload. Absent optional fields are omitted rather than sent as empty
+        // strings so the client can distinguish null from blank, and so they cost no bytes.
+        let mut data = std::collections::HashMap::new();
+        data.insert("id".to_string(), push_ids[i].clone());
+        // Without this the app cannot tell which local client the message belongs to.
+        data.insert("clientUuid".to_string(), client_uuid.clone());
+        data.insert("title".to_string(), title.to_string());
+        data.insert("body".to_string(), body.to_string());
+        data.insert("level".to_string(), level.to_string());
+        // The send time, so the client can show when a message was sent rather than when
+        // it happened to be received.
+        data.insert("createdAt".to_string(), rfc3339(created_at));
+        if priority != 0 {
+            data.insert("priority".to_string(), priority.to_string());
+        }
+        if let Some(value) = tags.as_deref().filter(|value| !value.is_empty() && *value != "[]") {
+            data.insert("tags".to_string(), value.to_string());
+        }
+        if let Some(value) = url.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("url".to_string(), value.to_string());
+        }
+        if let Some(value) = attachment.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("attachment".to_string(), value.to_string());
+        }
+        if !format.is_empty() {
+            data.insert("format".to_string(), format.to_string());
+        }
+        if let Some(value) = topic_id.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("topicId".to_string(), value.to_string());
+        }
+        if let Some(value) = topic_name.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("topicName".to_string(), value.to_string());
+        }
+        if let Some(value) = topic_display_name.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("topicDisplayName".to_string(), value.to_string());
+        }
+        if let Some(value) = topic_description.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("topicDescription".to_string(), value.to_string());
+        }
+        if let Some(value) = topic_icon.as_deref().filter(|value| !value.is_empty()) {
+            data.insert("topicIcon".to_string(), value.to_string());
+        }
+
+        // FCM rejects payloads over 4096 bytes as INVALID_ARGUMENT, which would fail the
+        // message (and retry it) forever. Topic icons are data URLs and can be hundreds of
+        // kilobytes on their own.
+        if !channels::fit_fcm_data(&mut data) {
+            tracing::warn!(
+                "[worker] FCM payload for {} cannot be reduced under {} bytes, skipping FCM (row is stored)",
+                client_uuid,
+                channels::FCM_DATA_LIMIT_BYTES
+            );
+            continue;
+        }
+
+        match channels::send_fcm(&fcm_cfg, token, data).await {
+            Ok(_) => tracing::debug!("[worker] FCM sent to {}", client_uuid),
+            Err(e) => {
+                let err = e.to_string();
+                if channels::is_fcm_token_invalid(&err) {
+                    // Google says this registration no longer exists. Keeping it would
+                    // make every future push fail the same way; clear it so the next
+                    // register/onNewToken from the client installs a fresh one. Scope the
+                    // clear to the token that failed: clearing by uuid alone would erase a
+                    // token the client had rotated in while this send was in flight.
+                    tracing::warn!(
+                        "[worker] FCM token for {} is dead, clearing it: {err}",
+                        client_uuid
+                    );
+                    if let Err(db_err) = sqlx::query(
+                        "UPDATE push_clients SET fcm_token = NULL WHERE uuid = ? AND fcm_token = ?",
+                    )
+                    .bind(client_uuid)
+                    .bind(token)
+                    .execute(pool)
+                    .await
+                    {
+                        tracing::warn!(
+                            "[worker] Failed to clear dead FCM token for {}: {db_err}",
+                            client_uuid
+                        );
+                    }
+                } else {
+                    tracing::warn!("[worker] FCM failed for {}: {err}", client_uuid);
+                }
+            }
+        }
     }
 }
