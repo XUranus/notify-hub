@@ -375,7 +375,7 @@ export function useApp() {
           setOfflineOpen(false)
           setOfflineMode(false)
           const mode = state.mode || 'sse'
-          const label = mode === 'sse' ? 'SSE' : mode === 'ws' ? 'WS' : 'Poll'
+          const label = mode === 'sse' ? 'SSE' : mode === 'ws' ? 'WebSocket' : 'Poll'
           setConnStatus({ text: label, connected: true })
           invoke('update_tray_status', { connected: true, mode, error: null })
         }

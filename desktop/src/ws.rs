@@ -130,7 +130,7 @@ pub fn start_ws(
                                 show_notification("NotifyHub", "Connection lost");
                                 s.was_connected = false;
                             }
-                            s.error = Some(format!("WS HTTP {}", status));
+                            s.error = Some(format!("WebSocket HTTP {}", status));
                         }
                         false
                     }
@@ -148,13 +148,13 @@ pub fn start_ws(
                                 }
                             }
                         } else {
-                            log::error!("[ws] Connection failed: {}", err_msg);
+                            log::error!("[WebSocket] Connection failed: {}", err_msg);
                             let mut s = lock_mutex(&state);
                             if s.was_connected {
                                 show_notification("NotifyHub", "Connection lost");
                                 s.was_connected = false;
                             }
-                            s.error = Some(format!("WS: {}", err_msg));
+                            s.error = Some(format!("WebSocket: {}", err_msg));
                         }
                         false
                     }
@@ -165,7 +165,7 @@ pub fn start_ws(
                             show_notification("NotifyHub", "Connection lost");
                             s.was_connected = false;
                         }
-                        s.error = Some("WS: connection timeout".to_string());
+                        s.error = Some("WebSocket: connection timeout".to_string());
                         false
                     }
                 }

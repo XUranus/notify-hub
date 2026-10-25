@@ -606,7 +606,7 @@ fn update_tray_status(tray_items: tauri::State<'_, TrayMenuItems>, connected: bo
     } else if connected {
         match mode.as_deref() {
             Some("sse") => "● Connected (SSE)".to_string(),
-            Some("ws") => "● Connected (WS)".to_string(),
+            Some("ws") => "● Connected (WebSocket)".to_string(),
             _ => "● Connected (Poll)".to_string(),
         }
     } else {
