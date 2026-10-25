@@ -262,6 +262,7 @@ fun MainScreen(
     var lastDeletedTopicName by remember { mutableStateOf("") }
 
     val isConnected = pollService?.isConnected?.value == true
+    val isSyncing = pollService?.isSyncing?.value == true
     val connectionMode = pollService?.actualConnectionMode?.value ?: "poll"
     val isOfflineMode = pollService?.isOfflineMode?.value == true
     val lastError = pollService?.lastError?.value
@@ -476,7 +477,11 @@ fun MainScreen(
                         Text("${selectedIds.size} ${i18n("selected")}", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(i18n("tab_messages"), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text(
+                                if (isSyncing) i18n("dash_updating") else i18n("tab_messages"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp
+                            )
                             if (unreadCount > 0) {
                                 Spacer(Modifier.width(6.dp))
                                 Badge { Text(unreadCount.toString()) }

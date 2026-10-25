@@ -110,6 +110,8 @@ class PollService : Service() {
 
     // Observable Compose state for UI (thread-safe for Compose observation)
     val isConnected = mutableStateOf(false)
+    /** True while the initial message backlog is being pulled after a (re)start. */
+    val isSyncing = mutableStateOf(false)
     val lastPollTime = mutableStateOf<String?>(null)
     val lastError = mutableStateOf<String?>(null)
     val isOfflineMode = mutableStateOf(false)
@@ -117,6 +119,7 @@ class PollService : Service() {
     val actualConnectionMode = mutableStateOf("poll") // tracks the real active mode
     @Volatile private var wasConnected = false
     private var reconnectJob: Job? = null
+    @Volatile private var syncSettleJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -235,6 +238,7 @@ class PollService : Service() {
         if (pollJob?.isActive == true) return
         isRunning = true
         instance = this
+        beginSyncing()
         reconnectDelay = RECONNECT_BASE_MS  // Reset backoff on fresh start
 
         pollJob = scope.launch {
@@ -254,6 +258,7 @@ class PollService : Service() {
                     // keep-alive worker believe the service was healthy and refuse to restart it.
                     isRunning = false
                     instance = null
+                    finishSyncing()
                     return@launch
                 }
                 AppLogger.d(TAG, "No JWT, attempting login...")
@@ -261,6 +266,7 @@ class PollService : Service() {
                 if (loginPair == null) {
                     isRunning = false
                     instance = null
+                    finishSyncing()
                     return@launch
                 }
                 jwt = loginPair.second
@@ -458,6 +464,7 @@ class PollService : Service() {
         lastPollTime.value = now
 
         if (messages.isNotEmpty()) {
+            scheduleSyncSettled()
             AppLogger.d(TAG, "Received ${messages.size} message(s) via $source")
             val newMessages = MessageStore.save(this@PollService, messages)
             AppLogger.d(TAG, "${messages.size} received, ${newMessages.size} new, ${messages.size - newMessages.size} duplicates")
@@ -541,8 +548,41 @@ class PollService : Service() {
         }
     }
 
+    /**
+     * Enter the "pulling the backlog" state. Only a fresh start (cold start, service restart,
+     * mode switch) does this — reconnects after a dropped connection leave the title alone,
+     * since the user did not ask for a refresh.
+     */
+    private fun beginSyncing() {
+        syncSettleJob?.cancel()
+        syncSettleJob = null
+        isSyncing.value = true
+    }
+
+    /**
+     * Called when a connection comes up and again for every batch that arrives. The title
+     * returns to normal after a quiet period, so a multi-page backlog stays "Updating..."
+     * until the last page is in, and an empty backlog still settles.
+     */
+    private fun scheduleSyncSettled() {
+        if (!isSyncing.value) return
+        syncSettleJob?.cancel()
+        syncSettleJob = scope.launch {
+            delay(Constants.SYNC_SETTLE_MS)
+            isSyncing.value = false
+        }
+    }
+
+    /** End the initial-pull state immediately (connection failed or attempts exhausted). */
+    private fun finishSyncing() {
+        syncSettleJob?.cancel()
+        syncSettleJob = null
+        isSyncing.value = false
+    }
+
     private fun handleConnectionRestored() {
         reconnectDelay = RECONNECT_BASE_MS
+        scheduleSyncSettled()
         if (!isConnected.value) {
             AppLogger.i(TAG, "Connection restored")
             if (wasConnected) {
@@ -642,10 +682,12 @@ class PollService : Service() {
             },
             onError = { e ->
                 AppLogger.e(TAG, "SSE error: ${e.message}")
+                finishSyncing()
                 scheduleReconnect(epoch, "sse") { sseClient?.stop(); sseClient = null }
             },
             onClosed = {
                 AppLogger.w(TAG, "SSE closed")
+                finishSyncing()
                 scheduleReconnect(epoch, "sse") { sseClient?.stop(); sseClient = null }
             },
             onAuthError = {
@@ -681,10 +723,12 @@ class PollService : Service() {
             },
             onError = { e ->
                 AppLogger.e(TAG, "WS error: ${e.message}")
+                finishSyncing()
                 scheduleReconnect(epoch, "ws") { wsClient?.stop(); wsClient = null }
             },
             onClosed = {
                 AppLogger.w(TAG, "WS closed")
+                finishSyncing()
                 scheduleReconnect(epoch, "ws") { wsClient?.stop(); wsClient = null }
             },
             onAuthError = {
@@ -714,6 +758,7 @@ class PollService : Service() {
                 // reconnect base, so the declared interval was a constant nothing read.
                 delay(POLL_INTERVAL_MS)
             } catch (e: PollException) {
+                finishSyncing()
                 if (e.code == 401 && pollConfig.username.isNotBlank()) {
                     AppLogger.w(TAG, "JWT expired (401), re-logging in...")
                     val reloginPair = loginAndCreateApi(pollConfig.serverUrl, pollConfig.username, pollConfig.password)

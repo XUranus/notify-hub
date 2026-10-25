@@ -36,6 +36,12 @@ object Constants {
     /** Poll interval in poll mode. */
     const val POLL_INTERVAL_MS = 5000L
 
+    /**
+     * Quiet period after the last initial-sync batch before the dashboard title drops its
+     * "Updating..." state. Also used when the backlog is empty, so a fresh connection settles.
+     */
+    const val SYNC_SETTLE_MS = 2000L
+
     /** First reconnect delay; doubles up to [RECONNECT_MAX_MS]. */
     const val RECONNECT_BASE_MS = 5000L
 
