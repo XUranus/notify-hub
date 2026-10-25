@@ -21,7 +21,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     image: notifyhub-backend
-    container_name: backend
+    container_name: notifyhub-server
     restart: unless-stopped
     expose:
       - "9527"
