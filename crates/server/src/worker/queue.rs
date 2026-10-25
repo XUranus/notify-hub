@@ -366,7 +366,32 @@ async fn create_push_messages(
 
                 match channels::send_fcm(fcm_cfg, token, data).await {
                     Ok(_) => tracing::debug!("[worker] FCM sent to {}", client_uuid),
-                    Err(e) => tracing::warn!("[worker] FCM failed for {}: {e}", client_uuid),
+                    Err(e) => {
+                        let err = e.to_string();
+                        if channels::is_fcm_token_invalid(&err) {
+                            // Google says this registration no longer exists. Keeping it would
+                            // make every future push fail the same way; clear it so the next
+                            // register/onNewToken from the client installs a fresh one.
+                            tracing::warn!(
+                                "[worker] FCM token for {} is dead, clearing it: {err}",
+                                client_uuid
+                            );
+                            if let Err(db_err) = sqlx::query(
+                                "UPDATE push_clients SET fcm_token = NULL WHERE uuid = ?",
+                            )
+                            .bind(client_uuid)
+                            .execute(pool)
+                            .await
+                            {
+                                tracing::warn!(
+                                    "[worker] Failed to clear dead FCM token for {}: {db_err}",
+                                    client_uuid
+                                );
+                            }
+                        } else {
+                            tracing::warn!("[worker] FCM failed for {}: {err}", client_uuid);
+                        }
+                    }
                 }
             }
         }

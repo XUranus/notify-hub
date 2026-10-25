@@ -419,3 +419,42 @@ pub async fn send_fcm(
         anyhow::bail!("FCM {status}: {err}")
     }
 }
+
+/// True when FCM rejected the registration token itself (HTTP 404 UNREGISTERED,
+/// or the legacy NotRegistered error) rather than the request. Sending to such a
+/// token can never succeed, so the caller should clear the stored token instead
+/// of retrying it on every message.
+pub fn is_fcm_token_invalid(error: &str) -> bool {
+    error.contains("UNREGISTERED") || error.contains("NotRegistered")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_unregistered_tokens() {
+        let observed = r#"FCM 404 Not Found: {
+  "error": {
+    "code": 404,
+    "message": "NotRegistered",
+    "status": "NOT_FOUND",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+        "errorCode": "UNREGISTERED"
+      }
+    ]
+  }
+}"#;
+        assert!(is_fcm_token_invalid(observed));
+        assert!(is_fcm_token_invalid("FCM 404: NotRegistered"));
+    }
+
+    #[test]
+    fn does_not_flag_transient_failures() {
+        assert!(!is_fcm_token_invalid("FCM 503 Service Unavailable: UNAVAILABLE"));
+        assert!(!is_fcm_token_invalid("FCM 429 Too Many Requests: QUOTA_EXCEEDED"));
+        assert!(!is_fcm_token_invalid("FCM 401 Unauthorized: invalid credentials"));
+    }
+}

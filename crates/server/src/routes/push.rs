@@ -279,7 +279,11 @@ async fn register_client(
                arch = COALESCE(excluded.arch, arch),
                desktop = COALESCE(excluded.desktop, desktop),
                app_version = COALESCE(excluded.app_version, app_version),
-               fcm_token = COALESCE(excluded.fcm_token, fcm_token),
+               -- Three states: NULL keeps the stored token (re-register without FCM info,
+               -- e.g. a desktop client or a JWT re-login), an empty string clears it (the
+               -- client's "FCM disabled" toggle — the only way it can stop server pushes),
+               -- anything else replaces it.
+               fcm_token = CASE WHEN excluded.fcm_token IS NULL THEN fcm_token ELSE excluded.fcm_token END,
                last_seen_at = excluded.last_seen_at,
                registered_at = excluded.registered_at
            WHERE push_clients.user_id = excluded.user_id"#,
