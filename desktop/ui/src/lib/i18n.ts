@@ -184,6 +184,7 @@ const I18N: Record<string, Record<string, string>> = {
     dnd8h: '8 Hours',
     dndForever: 'Until turned off',
     dndActive: 'DND',
+    dndResume: 'Resume notifications',
   },
   zh: {
     serverConfig: '服务器配置',
@@ -370,6 +371,7 @@ const I18N: Record<string, Record<string, string>> = {
     dnd8h: '8小时',
     dndForever: '直到手动关闭',
     dndActive: '免打扰',
+    dndResume: '恢复通知',
   },
   ja: {
     serverConfig: 'サーバー設定',
@@ -554,6 +556,7 @@ const I18N: Record<string, Record<string, string>> = {
     dnd8h: '8時間',
     dndForever: '手動でオフにするまで',
     dndActive: '取り込み中',
+    dndResume: '通知を再開',
   },
   ko: {
     serverConfig: '서버 설정',
@@ -737,6 +740,7 @@ const I18N: Record<string, Record<string, string>> = {
     dnd8h: '8시간',
     dndForever: '수동으로 끌 때까지',
     dndActive: '방해 금지',
+    dndResume: '알림 다시 켜기',
   },
 }
 

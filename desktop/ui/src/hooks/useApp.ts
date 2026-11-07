@@ -153,6 +153,16 @@ export function useApp() {
     return () => clearInterval(timer)
   }, [invoke])
 
+  const toggleDnd = useCallback(async () => {
+    const next = !dndActive
+    try {
+      await invoke('set_dnd', { until: next ? -1 : 0 })
+      setDndActive(next)
+    } catch (e) {
+      showToast(`${T.error}: ${e}`, 'error')
+    }
+  }, [dndActive, invoke, showToast, T.error])
+
   // ── Messages State ──
   const [allMessages, setAllMessages] = useState<Message[]>([])
   const allMessagesRef = useRef<Message[]>([])
@@ -464,7 +474,7 @@ export function useApp() {
     // Client
     clientUuid,
     // DND
-    dndActive,
+    dndActive, toggleDnd,
     // Tauri
     invoke,
   }

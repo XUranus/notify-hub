@@ -40,6 +40,7 @@ export default function App() {
         detailMsg={app.detailMsg}
         topicDetailKey={app.topicDetailKey}
         dndActive={app.dndActive}
+        onToggleDnd={app.toggleDnd}
       />
 
       {app.currentView === 'boot' && (
