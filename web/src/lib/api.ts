@@ -169,12 +169,15 @@ export const topicsApi = {
 }
 
 export const messagesApi = {
-  list: (params?: { page?: number; pageSize?: number; status?: string; channel?: string }) => {
+  list: (params?: { page?: number; pageSize?: number; status?: string; channel?: string; search?: string; from?: number; to?: number }) => {
     const query = new URLSearchParams()
     if (params?.page) query.set('page', String(params.page))
     if (params?.pageSize) query.set('pageSize', String(params.pageSize))
     if (params?.status) query.set('status', params.status)
     if (params?.channel) query.set('channel', params.channel)
+    if (params?.search) query.set('search', params.search)
+    if (params?.from != null) query.set('from', String(params.from))
+    if (params?.to != null) query.set('to', String(params.to))
     const qs = query.toString()
     return request<any>('GET', `/user/messages${qs ? `?${qs}` : ''}`)
   },
@@ -188,6 +191,7 @@ export const messagesApi = {
   get: (id: string) => request<any>('GET', `/user/messages/${id}`),
   retry: (id: string) => request<any>('POST', `/admin/messages/${id}/retry`),
   delete: (id: string) => request<any>('DELETE', `/admin/messages/${id}`),
+  batchDelete: (ids: string[]) => request<{ deleted: number; deleted_push_messages: number }>('POST', '/admin/messages/batch-delete', { ids }),
   deleteAll: () => request<{ deleted_messages: number; deleted_push_messages: number }>('DELETE', '/admin/messages/all'),
 }
 

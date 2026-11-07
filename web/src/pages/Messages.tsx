@@ -4,12 +4,13 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
+import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 import { messagesApi, topicsApi } from '@/lib/api'
 import { useTranslation } from '@/lib/i18n'
 import { POLL_INTERVAL_MS, COPY_TIMEOUT_MS } from '@/lib/constants'
-import { RefreshCw, RotateCw, Trash2, Download, Paperclip, ExternalLink, SlidersHorizontal, ChevronDown, Copy, Check } from 'lucide-react'
+import { RefreshCw, RotateCw, Trash2, Download, Paperclip, ExternalLink, SlidersHorizontal, ChevronDown, Copy, Check, Search, X } from 'lucide-react'
 import { formatDate, shortId, toDate } from '@/lib/utils'
 import { toast } from 'sonner'
 
@@ -87,6 +88,17 @@ function downloadFile(content: string, filename: string, mimeType: string) {
   URL.revokeObjectURL(url)
 }
 
+/** Unix-second bounds for the local calendar day, end-exclusive. */
+function dayRange(date: string): { from?: number; to?: number } {
+  if (!date) return {}
+  const [y, m, d] = date.split('-').map(Number)
+  if (!y || !m || !d) return {}
+  return {
+    from: Math.floor(new Date(y, m - 1, d).getTime() / 1000),
+    to: Math.floor(new Date(y, m - 1, d + 1).getTime() / 1000),
+  }
+}
+
 const EXPORT_FIELDS: (keyof Message)[] = ['id', 'channelType', 'channelName', 'toAddress', 'subject', 'body', 'status', 'retryCount', 'errorMessage', 'ipAddress', 'ipLocation', 'app', 'createdAt', 'sentAt', 'tags', 'priority', 'url', 'attachment', 'format', 'topicId']
 
 function getField(m: Message, key: keyof Message): unknown {
@@ -158,6 +170,11 @@ export default function Messages() {
   const [page, setPage] = useState(1)
   const [statusFilter, setStatusFilter] = useState('')
   const [channelFilter, setChannelFilter] = useState('')
+  const [searchInput, setSearchInput] = useState('')
+  const [search, setSearch] = useState('')
+  const [dateFilter, setDateFilter] = useState('')
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [deletingSelected, setDeletingSelected] = useState(false)
   const [selectedMsg, setSelectedMsg] = useState<Message | null>(null)
   const [topicName, setTopicName] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
@@ -170,6 +187,8 @@ export default function Messages() {
   const colPickerRef = useRef<HTMLDivElement>(null)
   const pageRef = useRef(page)
   const statusFilterRef = useRef(statusFilter)
+  const searchRef = useRef(search)
+  const dateFilterRef = useRef(dateFilter)
 
   // Click outside or Escape to close column picker
   useEffect(() => {
@@ -244,16 +263,38 @@ export default function Messages() {
     return messages.filter((m) => m.channelType === channelFilter)
   }, [messages, channelFilter])
 
+  const allSelected = filteredMessages.length > 0 && filteredMessages.every((m) => selectedIds.has(m.id))
+  const someSelected = filteredMessages.some((m) => selectedIds.has(m.id))
+
   const col = (key: ColumnKey) => visibleCols.has(key)
 
   // Keep refs in sync with state so load() always reads current values
   useEffect(() => { pageRef.current = page }, [page])
   useEffect(() => { statusFilterRef.current = statusFilter }, [statusFilter])
+  useEffect(() => { searchRef.current = search }, [search])
+  useEffect(() => { dateFilterRef.current = dateFilter }, [dateFilter])
+
+  // Debounce typing so each keystroke does not hit the list endpoint.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setSearch(searchInput.trim())
+      setPage(1)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [searchInput])
 
   const load = () => {
     setLoading(true)
     setError('')
-    messagesApi.list({ page: pageRef.current, pageSize: 20, status: statusFilterRef.current || undefined }).then((res) => {
+    const range = dayRange(dateFilterRef.current)
+    messagesApi.list({
+      page: pageRef.current,
+      pageSize: 20,
+      status: statusFilterRef.current || undefined,
+      search: searchRef.current || undefined,
+      from: range.from,
+      to: range.to,
+    }).then((res) => {
       if (res.success && res.data) {
         setMessages(res.data.items || [])
         setTotal(res.data.total || 0)
@@ -265,7 +306,12 @@ export default function Messages() {
     }).finally(() => setLoading(false))
   }
 
-  useEffect(() => { load() }, [page, statusFilter])
+  useEffect(() => { load() }, [page, statusFilter, search, dateFilter])
+
+  // A selection only applies to the rows currently on screen.
+  useEffect(() => {
+    setSelectedIds(new Set())
+  }, [page, statusFilter, search, dateFilter, channelFilter])
 
   // Auto-refresh every 30s (load reads from refs, so no stale closure)
   useEffect(() => {
@@ -309,6 +355,49 @@ export default function Messages() {
         messagesApi.delete(id).catch(() => {})
       },
     })
+  }
+
+  const toggleSelected = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleSelectAll = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (allSelected) filteredMessages.forEach((m) => next.delete(m.id))
+      else filteredMessages.forEach((m) => next.add(m.id))
+      return next
+    })
+  }
+
+  const handleBatchDelete = async () => {
+    if (selectedIds.size === 0) return
+    const ids = Array.from(selectedIds)
+    const ok = await confirm({
+      description: t('messages.batchDeleteConfirm', { count: ids.length }),
+      variant: 'destructive',
+      confirmLabel: t('messages.batchDelete'),
+    })
+    if (!ok) return
+
+    setDeletingSelected(true)
+    try {
+      const res = await messagesApi.batchDelete(ids)
+      if (res.success) {
+        toast.success(t('messages.batchDeleted', { count: res.data?.deleted ?? ids.length }))
+        setSelectedIds(new Set())
+        load()
+      } else {
+        toast.error(res.error || 'Failed to delete messages')
+      }
+    } finally {
+      setDeletingSelected(false)
+    }
   }
 
   const handleClearAll = async () => {
@@ -384,6 +473,61 @@ export default function Messages() {
         </div>
       )}
 
+      <div className="flex gap-2 mb-3 flex-wrap items-center">
+        {/* Search across id, subject, summary (body) and recipient */}
+        <div className="relative w-full sm:w-72">
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder={t('messages.searchPlaceholder')}
+            aria-label={t('messages.searchPlaceholder')}
+            className="h-9 pl-9 pr-8"
+          />
+          {searchInput && (
+            <button
+              type="button"
+              onClick={() => setSearchInput('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+              aria-label={t('messages.clearSearch')}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Creation-day filter */}
+        <div className="flex items-center gap-1">
+          <Input
+            type="date"
+            value={dateFilter}
+            onChange={(e) => { setDateFilter(e.target.value); setPage(1) }}
+            aria-label={t('messages.filterDate')}
+            className="h-9 w-[160px]"
+          />
+          {dateFilter && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-9 px-2"
+              onClick={() => { setDateFilter(''); setPage(1) }}
+              aria-label={t('messages.clearDate')}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
+
+        <div className="flex-1" />
+
+        {selectedIds.size > 0 && (
+          <Button variant="destructive" size="sm" disabled={deletingSelected} onClick={handleBatchDelete}>
+            <Trash2 className="h-4 w-4 mr-1" />
+            {t('messages.batchDelete')} ({selectedIds.size})
+          </Button>
+        )}
+      </div>
+
       <div className="flex gap-2 mb-4 flex-wrap items-center">
         {/* Status filter */}
         {statuses.map((s) => (
@@ -458,11 +602,22 @@ export default function Messages() {
 
       <Card>
         <CardContent className="p-0 overflow-x-auto">
-          <table className="w-full min-w-[960px] table-fixed">
+          <table className="w-full min-w-[1000px] table-fixed">
             <thead>
               <tr className="border-b">
-                {col('id') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[96px]">{t('messages.colId')}</th>}
-                {col('channel') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[112px]">{t('messages.colChannel')}</th>}
+                <th className="w-[32px] px-2 py-2">
+                  <input
+                    type="checkbox"
+                    aria-label={t('messages.selectAll')}
+                    checked={allSelected}
+                    ref={(el) => { if (el) el.indeterminate = someSelected && !allSelected }}
+                    onChange={toggleSelectAll}
+                    disabled={loading || filteredMessages.length === 0}
+                    className="rounded accent-primary"
+                  />
+                </th>
+                {col('id') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[88px]">{t('messages.colId')}</th>}
+                {col('channel') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap w-[104px]">{t('messages.colChannel')}</th>}
                 {col('to') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[140px]">{t('messages.colTo')}</th>}
                 {col('subject') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[220px]">{t('messages.colSubject')}</th>}
                 {col('summary') && <th className="text-left px-3 py-2 text-xs font-medium text-muted-foreground w-[250px]">{t('messages.colSummary')}</th>}
@@ -482,6 +637,7 @@ export default function Messages() {
                 // Skeleton rows while loading
                 Array.from({ length: 5 }).map((_, i) => (
                   <tr key={`skeleton-${i}`} className="border-b">
+                    <td className="px-2 py-2"><Skeleton className="h-4 w-4" /></td>
                     {col('id') && <td className="px-3 py-2"><Skeleton className="h-4 w-12" /></td>}
                     {col('channel') && <td className="px-3 py-2"><Skeleton className="h-5 w-14" /></td>}
                     {col('to') && <td className="px-3 py-2"><Skeleton className="h-4 w-20" /></td>}
@@ -506,9 +662,18 @@ export default function Messages() {
                     return (
                     <tr
                       key={msg.id}
-                      className="border-b hover:bg-muted/50 cursor-pointer"
+                      className={`border-b hover:bg-muted/50 cursor-pointer ${selectedIds.has(msg.id) ? 'bg-muted/40' : ''}`}
                       onClick={() => setSelectedMsg(msg)}
                     >
+                      <td className="px-2 py-1.5" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(msg.id)}
+                          onChange={() => toggleSelected(msg.id)}
+                          aria-label={t('messages.selectMessage')}
+                          className="rounded accent-primary"
+                        />
+                      </td>
                       {col('id') && (
                         <td className="px-3 py-1.5 text-xs whitespace-nowrap">
                           <Badge variant="secondary" className="text-[10px] font-mono" title={msg.id}>{shortId(msg.id)}</Badge>
@@ -602,7 +767,7 @@ export default function Messages() {
                   )})}
                   {filteredMessages.length === 0 && (
                     <tr>
-                      <td colSpan={visibleCols.size}>
+                      <td colSpan={visibleCols.size + 1}>
                         <EmptyState title={t('messages.empty')} />
                       </td>
                     </tr>

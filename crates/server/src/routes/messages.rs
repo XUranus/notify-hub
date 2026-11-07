@@ -22,6 +22,10 @@ pub fn router() -> Router<AppState> {
         // Admin API (JWT, admin sees all, admin-only operations)
         .route("/api/admin/messages", get(admin_list_messages))
         .route("/api/admin/messages/export", get(export_messages))
+        .route(
+            "/api/admin/messages/batch-delete",
+            post(batch_delete_messages),
+        )
         .route("/api/admin/messages/{id}", get(admin_get_message).delete(delete_message))
         .route("/api/admin/messages/{id}/retry", post(retry_message))
         .route("/api/admin/messages/all", delete(delete_all_messages))
@@ -34,6 +38,11 @@ struct ListParams {
     page_size: Option<i64>,
     status: Option<String>,
     topic: Option<String>,
+    search: Option<String>,
+    /// Inclusive lower bound on `created_at`, in Unix seconds.
+    from: Option<i64>,
+    /// Exclusive upper bound on `created_at`, in Unix seconds.
+    to: Option<i64>,
 }
 
 // ── Public API handlers (DualAuth: JWT + API token, user sees own) ──
@@ -105,53 +114,76 @@ async fn list_messages_core(
     let page = params.page.unwrap_or(1).max(1);
     let page_size = params.page_size.unwrap_or(50).min(500);
     let offset = (page - 1) * page_size;
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let (count_sql, list_sql) = match (is_admin, &params.status, &params.topic) {
-        (true, Some(_), Some(_)) => (
-            "SELECT COUNT(*) FROM messages WHERE status = ? AND topic_id = ?",
-            "SELECT * FROM messages WHERE status = ? AND topic_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (true, Some(_), None) => (
-            "SELECT COUNT(*) FROM messages WHERE status = ?",
-            "SELECT * FROM messages WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (true, None, Some(_)) => (
-            "SELECT COUNT(*) FROM messages WHERE topic_id = ?",
-            "SELECT * FROM messages WHERE topic_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (true, None, None) => (
-            "SELECT COUNT(*) FROM messages",
-            "SELECT * FROM messages ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (false, Some(_), Some(_)) => (
-            "SELECT COUNT(*) FROM messages WHERE user_id = ? AND status = ? AND topic_id = ?",
-            "SELECT * FROM messages WHERE user_id = ? AND status = ? AND topic_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (false, Some(_), None) => (
-            "SELECT COUNT(*) FROM messages WHERE user_id = ? AND status = ?",
-            "SELECT * FROM messages WHERE user_id = ? AND status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (false, None, Some(_)) => (
-            "SELECT COUNT(*) FROM messages WHERE user_id = ? AND topic_id = ?",
-            "SELECT * FROM messages WHERE user_id = ? AND topic_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
-        (false, None, None) => (
-            "SELECT COUNT(*) FROM messages WHERE user_id = ?",
-            "SELECT * FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        ),
+    // Build the predicate once so the count and page queries cannot drift apart. Search and
+    // date filters have to be applied by the database: filtering only the current page in
+    // the browser would make `total` and pagination lie.
+    let mut clauses: Vec<&str> = Vec::new();
+    if !is_admin {
+        clauses.push("user_id = ?");
+    }
+    if params.status.is_some() {
+        clauses.push("status = ?");
+    }
+    if params.topic.is_some() {
+        clauses.push("topic_id = ?");
+    }
+    if search.is_some() {
+        clauses.push("(id LIKE ? OR subject LIKE ? OR body LIKE ? OR to_address LIKE ?)");
+    }
+    if params.from.is_some() {
+        clauses.push("created_at >= ?");
+    }
+    if params.to.is_some() {
+        clauses.push("created_at < ?");
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
     };
 
-    let mut count_q = sqlx::query_as::<_, (i64,)>(count_sql);
-    if !is_admin { count_q = count_q.bind(user_id); }
-    if let Some(ref status) = params.status { count_q = count_q.bind(status); }
-    if let Some(ref topic) = params.topic { count_q = count_q.bind(topic); }
-    let total: (i64,) = count_q.fetch_one(&state.pool).await?;
+    let count_sql = format!("SELECT COUNT(*) FROM messages{where_sql}");
+    let list_sql =
+        format!("SELECT * FROM messages{where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?");
 
-    let mut list_q = sqlx::query_as::<_, MessageRow>(list_sql);
-    if !is_admin { list_q = list_q.bind(user_id); }
-    if let Some(ref status) = params.status { list_q = list_q.bind(status); }
-    if let Some(ref topic) = params.topic { list_q = list_q.bind(topic); }
+    let mut count_q = sqlx::query_as::<_, (i64,)>(&count_sql);
+    let mut list_q = sqlx::query_as::<_, MessageRow>(&list_sql);
+    if !is_admin {
+        count_q = count_q.bind(user_id);
+        list_q = list_q.bind(user_id);
+    }
+    if let Some(ref status) = params.status {
+        count_q = count_q.bind(status);
+        list_q = list_q.bind(status);
+    }
+    if let Some(ref topic) = params.topic {
+        count_q = count_q.bind(topic);
+        list_q = list_q.bind(topic);
+    }
+    if let Some(search) = search {
+        let pattern = format!("%{search}%");
+        for _ in 0..4 {
+            count_q = count_q.bind(pattern.clone());
+            list_q = list_q.bind(pattern.clone());
+        }
+    }
+    if let Some(from) = params.from {
+        count_q = count_q.bind(from);
+        list_q = list_q.bind(from);
+    }
+    if let Some(to) = params.to {
+        count_q = count_q.bind(to);
+        list_q = list_q.bind(to);
+    }
     list_q = list_q.bind(page_size).bind(offset);
+
+    let total: (i64,) = count_q.fetch_one(&state.pool).await?;
     let rows: Vec<MessageRow> = list_q.fetch_all(&state.pool).await?;
 
     let messages: Vec<Message> = rows.into_iter().map(Message::from).collect();
@@ -227,6 +259,64 @@ async fn delete_message(
     }
 
     Ok(Json(ApiResponse::success()))
+}
+
+#[derive(Deserialize)]
+struct BatchDeleteRequest {
+    ids: Vec<String>,
+}
+
+/// Admin-only batch delete used by the message list.
+///
+/// Push rows are removed as well: leaving them behind would keep delivering a message whose
+/// record no longer exists. Chunking keeps the statement under SQLite's bound-variable limit.
+async fn batch_delete_messages(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<BatchDeleteRequest>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    require_admin(&auth)?;
+
+    let ids: Vec<&str> = req
+        .ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "deleted": 0,
+            "deleted_push_messages": 0
+        }))));
+    }
+
+    let mut deleted = 0u64;
+    let mut deleted_push = 0u64;
+    let mut tx = state.pool.begin().await?;
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+
+        let push_sql =
+            format!("DELETE FROM push_messages WHERE source_message_id IN ({placeholders})");
+        let mut push_q = sqlx::query(&push_sql);
+        for id in chunk {
+            push_q = push_q.bind(*id);
+        }
+        deleted_push += push_q.execute(&mut *tx).await?.rows_affected();
+
+        let msg_sql = format!("DELETE FROM messages WHERE id IN ({placeholders})");
+        let mut msg_q = sqlx::query(&msg_sql);
+        for id in chunk {
+            msg_q = msg_q.bind(*id);
+        }
+        deleted += msg_q.execute(&mut *tx).await?.rows_affected();
+    }
+    tx.commit().await?;
+
+    Ok(Json(ApiResponse::ok(serde_json::json!({
+        "deleted": deleted,
+        "deleted_push_messages": deleted_push
+    }))))
 }
 
 async fn delete_all_messages(
