@@ -14,8 +14,8 @@ android {
         applicationId = "com.xuranus.notifyhub"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.6.2"
+        versionCode = 8
+        versionName = "0.6.3"
         // Needed to run anything in src/androidTest — the migration test lives there.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
