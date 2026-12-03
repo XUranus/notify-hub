@@ -170,11 +170,23 @@ Error: The process '.../cmdline-tools/16.0/bin/sdkmanager' failed with exit code
 
 **Root Cause:** The `release` job declares `needs:` on all six build jobs *and* `if: always()`. `always()` overrides the implicit success requirement of `needs`, so the job runs even when everything it depends on failed. `download-artifact` then finds nothing and `softprops/action-gh-release` creates the release with an empty file list.
 
-**Fix:** Not changed — the tag was moved to the fixing commit and re-pushed, which re-ran the pipeline and overwrote the empty release. Flagged here because an `always()` release job that publishes on total failure will mislead again the next time builds go red; the usual guard is `if: !cancelled() && !failure()` if only the docs deploy should run unconditionally.
+**Fix:** v0.6.3: the release job now runs only when `!cancelled() && !failure()`, so a failed build skips publishing instead of creating a partial release.
 
 **Affected:** The `release` job.
 
-**Status:** Open — worked around, not fixed.
+**Status:** Fixed in v0.6.3.
+
+## appimagetool rejects the repack temp AppDir (v0.6.3)
+
+**Symptom:** Linux AppImage jobs fail at `Patch AppImage (fix EGL_BAD_ALLOC)` with `found 1 ERROR(S) in the AppDir`; no AppImage is produced.
+
+**Root Cause:** `mktemp -d` creates a 0700 scratch directory, and the continuous appimagetool now treats non-traversable AppDir directories as an error. The extracted tree inherits those modes.
+
+**Fix:** `desktop/patch-appimage.sh` now runs `chmod -R a+rX` on the extracted AppDir before repacking.
+
+**Affected:** `build-linux-amd64`, `build-linux-aarch64`.
+
+**Status:** Fixed in v0.6.3.
 
 ## Window renders fully transparent — components appear only under the cursor (post-v0.6.2)
 

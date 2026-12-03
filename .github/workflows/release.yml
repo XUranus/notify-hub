@@ -323,7 +323,11 @@ jobs:
           NOTIFYHUB_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew clean assembleRelease --stacktrace --no-build-cache
+          ./gradlew clean assembleRelease --stacktrace --no-build-cache || {
+            echo "::warning::Gradle failed; retrying once in case plugin resolution was transient"
+            sleep 10
+            ./gradlew clean assembleRelease --stacktrace --no-build-cache
+          }
 
       - name: Rename artifact
         run: |
@@ -347,7 +351,9 @@ jobs:
       - build-macos-arm64
       - build-windows-amd64
       - build-android
-    if: always()
+    # Do not publish a partial release when any build failed. `always()` here used
+    # to create an empty/incomplete GitHub release whenever the pipeline was red.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -28,11 +28,19 @@ APPIMAGE="$(readlink -f "$APPIMAGE")"
 [ -x "$TOOL" ] || { echo "patch-appimage: appimagetool not executable: $TOOL" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
+chmod 755 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
 # APPIMAGE_EXTRACT_AND_RUN because GitHub runners have no FUSE; using the AppImage's
 # own runtime also avoids having to locate the squashfs superblock by hand.
 ( cd "$WORK" && APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --appimage-extract >/dev/null )
+
+# appimagetool refuses to repack an AppDir whose directories are not traversable by
+# other users. The extraction can leave 0700 modes behind (the scratch dir itself is
+# created with mktemp's 0700), which the continuous appimagetool now treats as an
+# error. Make the tree world-readable/traversable before repacking.
+chmod -R a+rX "$WORK/squashfs-root"
+chmod a+rx "$WORK/squashfs-root/AppRun"
 
 cat > "$WORK/squashfs-root/AppRun" <<'APPRUN'
 #!/usr/bin/env bash
