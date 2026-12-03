@@ -12,9 +12,15 @@ import sqlite3
 import threading
 import socket
 
-SERVER = "http://localhost:3000"
-CLI_BIN = "/home/xuranus/workspace/notifier/crates/target/release/notifyhub-cli"
-DB_PATH = "/home/xuranus/workspace/notifier/crates/data/notifyhub.db"
+from _env import (
+    ADMIN_PASSWORD,
+    ADMIN_USER,
+    CLI_BIN,
+    DB_PATH,
+    SERVER,
+    SERVER_BIN,
+)
+
 LOG_DIR = "/tmp/notifyhub-fault-test"
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -22,7 +28,7 @@ os.makedirs(LOG_DIR, exist_ok=True)
 
 def get_token():
     resp = requests.post(f"{SERVER}/api/auth/login", json={
-        "emailOrUsername": "admin@notifyhub.local", "password": "admin123"
+        "emailOrUsername": ADMIN_USER, "password": ADMIN_PASSWORD
     }, timeout=10)
     return resp.json()["data"]["token"]
 
@@ -95,7 +101,7 @@ def start_server():
     env = os.environ.copy()
     env["JWT_SECRET"] = "notifyhub-fixed-secret-key-2026"
     proc = subprocess.Popen(
-        ["/home/xuranus/workspace/notifier/crates/target/release/notifyhub-server"],
+        [SERVER_BIN],
         stdout=open("/tmp/notifyhub-server.log", "w"),
         stderr=subprocess.STDOUT,
         env=env,
@@ -110,7 +116,7 @@ def wait_for_server(timeout=30):
     while time.monotonic() - start < timeout:
         try:
             resp = requests.post(f"{SERVER}/api/auth/login",
-                json={"emailOrUsername": "admin@notifyhub.local", "password": "admin123"},
+                json={"emailOrUsername": ADMIN_USER, "password": ADMIN_PASSWORD},
                 timeout=3)
             if resp.status_code == 200:
                 return True

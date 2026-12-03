@@ -11,17 +11,16 @@ import signal
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-SERVER = "http://localhost:3000"
-CLI_BIN = "/home/xuranus/workspace/notifier/crates/target/release/notifyhub-cli"
-DB_PATH = "/home/xuranus/workspace/notifier/crates/data/notifyhub.db"
+from _env import ADMIN_PASSWORD, ADMIN_USER, CLI_BIN, DB_PATH, SERVER
+
 LISTEN_LOG_DIR = "/tmp/notifyhub-modes-test"
 os.makedirs(LISTEN_LOG_DIR, exist_ok=True)
 
 
 def get_token():
     resp = requests.post(f"{SERVER}/api/auth/login", json={
-        "emailOrUsername": "admin@notifyhub.local",
-        "password": "admin123"
+        "emailOrUsername": ADMIN_USER,
+        "password": ADMIN_PASSWORD
     }, timeout=10)
     return resp.json()["data"]["token"]
 

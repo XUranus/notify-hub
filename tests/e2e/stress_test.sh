@@ -1,7 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
-SERVER="http://localhost:3000"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SERVER="${NOTIFYHUB_SERVER:-http://localhost:3000}"
+SERVER_BIN="${NOTIFYHUB_SERVER_BIN:-$REPO_ROOT/crates/target/release/notifyhub-server}"
+DB_PATH="${NOTIFYHUB_DB:-$REPO_ROOT/crates/data/notifyhub.db}"
+ADMIN_USER="${NOTIFYHUB_ADMIN_USER:-admin@notifyhub.local}"
+ADMIN_PASSWORD="${NOTIFYHUB_ADMIN_PASSWORD:-admin123}"
+JWT_SECRET="${NOTIFYHUB_JWT_SECRET:-notifyhub-fixed-secret-key-2026}"
 TOKEN=""
 LOG_DIR="/tmp/notifyhub-stress-test"
 mkdir -p "$LOG_DIR"
@@ -9,9 +15,12 @@ mkdir -p "$LOG_DIR"
 # ─── Helper: login and get token ───
 get_token() {
     local resp
+    local login_body
+    login_body=$(jq -n --arg u "$ADMIN_USER" --arg p "$ADMIN_PASSWORD" \
+        '{emailOrUsername:$u,password:$p}')
     resp=$(curl -s -m 10 -X POST "$SERVER/api/auth/login" \
         -H 'Content-Type: application/json' \
-        -d '{"emailOrUsername":"admin@notifyhub.local","password":"admin123"}')
+        -d "$login_body")
     TOKEN=$(echo "$resp" | jq -r '.data.token')
     if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
         echo "ERROR: Login failed: $resp"
@@ -107,7 +116,7 @@ test_concurrent_burst() {
     local result_file="$LOG_DIR/concurrent_results.txt"
     > "$result_file"
     cat "$payload_file" | xargs -P "$concurrency" -I {} bash -c "
-        curl -s -m 10 -X POST '$SERVER/api/v1/send' \
+        curl -s -m 10 -X POST "$SERVER/api/v1/send" \
             -H 'Authorization: Bearer $TOKEN' \
             -H 'Content-Type: application/json' \
             -d '{}' 2>/dev/null | jq -r '.success // false'
@@ -156,7 +165,7 @@ test_rapid_fire() {
     local result_file="$LOG_DIR/rapid_results.txt"
     > "$result_file"
     cat "$payload_file" | xargs -P 20 -I {} bash -c "
-        curl -s -m 15 -X POST '$SERVER/api/v1/send' \
+        curl -s -m 15 -X POST "$SERVER/api/v1/send" \
             -H 'Authorization: Bearer $TOKEN' \
             -H 'Content-Type: application/json' \
             -d '{}' 2>/dev/null | jq -r '.success // false'
@@ -200,8 +209,7 @@ test_server_restart() {
     sleep 2
 
     echo "  Restarting server..."
-    cd /home/xuranus/workspace/notifier/crates
-    JWT_SECRET="notifyhub-fixed-secret-key-2026" nohup ./target/release/notifyhub-server > /tmp/notifyhub-server.log 2>&1 &
+    (cd "$REPO_ROOT/crates" && JWT_SECRET="$JWT_SECRET" nohup "$SERVER_BIN" > /tmp/notifyhub-server.log 2>&1 &)
     sleep 3
 
     # Re-login
@@ -230,8 +238,7 @@ test_listener_resilience() {
     echo "  Restarting server (listener should reconnect)..."
     pkill -f "notifyhub-server" || true
     sleep 2
-    cd /home/xuranus/workspace/notifier/crates
-    JWT_SECRET="notifyhub-fixed-secret-key-2026" nohup ./target/release/notifyhub-server > /tmp/notifyhub-server.log 2>&1 &
+    (cd "$REPO_ROOT/crates" && JWT_SECRET="$JWT_SECRET" nohup "$SERVER_BIN" > /tmp/notifyhub-server.log 2>&1 &)
     sleep 5
     get_token
 
@@ -251,7 +258,7 @@ collect_metrics() {
     echo "═══════════════════════════════════════════════════"
 
     # Database stats
-    local db_path="/home/xuranus/workspace/notifier/crates/data/notifyhub.db"
+    local db_path="$DB_PATH"
     if [ -f "$db_path" ]; then
         echo "  Database stats:"
         local total queued sent delivered failed push_total push_undelivered push_clients

@@ -8,15 +8,16 @@ import sys
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-SERVER = "http://localhost:3000"
+from _env import ADMIN_PASSWORD, ADMIN_USER, DB_PATH, SERVER
+
 LOG_DIR = "/tmp/notifyhub-stress-test"
 os.makedirs(LOG_DIR, exist_ok=True)
 
 # ─── Auth ───
 def get_token():
     resp = requests.post(f"{SERVER}/api/auth/login", json={
-        "emailOrUsername": "admin@notifyhub.local",
-        "password": "admin123"
+        "emailOrUsername": ADMIN_USER,
+        "password": ADMIN_PASSWORD
     }, timeout=10)
     data = resp.json()
     token = data.get("data", {}).get("token")
@@ -195,7 +196,7 @@ def collect_metrics():
     print("  DATABASE METRICS")
     print("=" * 60)
 
-    db_path = "/home/xuranus/workspace/notifier/crates/data/notifyhub.db"
+    db_path = DB_PATH
     if not os.path.exists(db_path):
         print("  DB not found")
         return
