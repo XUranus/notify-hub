@@ -242,11 +242,8 @@ export function useApp() {
       groups.get(key)!.messages.push(m)
     }
     const arr = Array.from(groups.values())
-    arr.sort((a, b) => {
-      if (!a.topicId && b.topicId) return 1; if (a.topicId && !b.topicId) return -1
-      return (b.messages[0]?.received_at || '').localeCompare(a.messages[0]?.received_at || '')
-    })
     for (const g of arr) g.messages.sort((a, b) => (b.received_at || '').localeCompare(a.received_at || ''))
+    arr.sort((a, b) => (b.messages[0]?.received_at || '').localeCompare(a.messages[0]?.received_at || ''))
     for (const g of arr) {
       const unread = g.messages.filter((m: Message) => !m.read).length
       const total = g.messages.length
