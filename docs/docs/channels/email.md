@@ -4,7 +4,7 @@ sidebar_position: 2
 
 # Email Channel (SMTP)
 
-The email channel delivers notifications over SMTP using [nodemailer](https://nodemailer.com/) under the hood. It supports TLS/SSL encryption, authentication, and works with any standards-compliant SMTP server.
+The email channel delivers notifications over SMTP using the Rust `lettre` crate under the hood. It supports TLS/SSL encryption, authentication, and works with any standards-compliant SMTP server.
 
 ## Setup Guide
 
@@ -53,7 +53,7 @@ A successful test confirms the SMTP server is reachable and credentials are vali
 If this is your primary email channel, set it as the default:
 
 ```bash
-curl -X PATCH http://localhost:9527/api/admin/channels/{channelId} \
+curl -X PUT http://localhost:9527/api/admin/channels/{channelId} \
   -H "Authorization: Bearer <ADMIN_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{ "isDefault": true }'

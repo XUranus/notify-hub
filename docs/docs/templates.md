@@ -112,7 +112,7 @@ Pass the `template` name and `variables` object in the send API call.
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "email",
@@ -132,7 +132,7 @@ curl -X POST http://localhost:9527/api/v1/send \
 const response = await fetch("http://localhost:9527/api/v1/send", {
   method: "POST",
   headers: {
-    Authorization: "Bearer nh_your_token_here",
+    Authorization: "Bearer nfkey_your_token_here",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -151,7 +151,7 @@ import requests
 
 resp = requests.post(
     "http://localhost:9527/api/v1/send",
-    headers={"Authorization": "Bearer nh_your_token_here"},
+    headers={"Authorization": "Bearer nfkey_your_token_here"},
     json={
         "channel": "email",
         "to": "customer@example.com",
@@ -200,7 +200,7 @@ You can also send an inline body directly without creating a saved template:
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "sms",

@@ -19,7 +19,7 @@ flowchart TD
     D --> F[Decrypt channel config]
     E --> F
     F --> G[Adapter Registry]
-    G -->|type = email| H[Email Adapter<br/>nodemailer / SMTP]
+    G -->|type = email| H[Email Adapter<br/>lettre / SMTP]
     G -->|type = sms| I[SMS Adapter]
     I -->|provider = twilio| J[Twilio Provider]
     I -->|provider = aliyun| K[Aliyun SMS Provider]
@@ -44,7 +44,7 @@ NotifyHub 使用**适配器注册表**将渠道配置与投递逻辑解耦。每
 ### 工作原理
 
 1. 应用启动时，每个适配器以唯一的类型键（如 `email`、`sms:twilio`、`sms:aliyun`、`sms:tencent`）注册到注册表中。
-2. 当发送请求到达时，服务在数据库中查找目标渠道，解密其配置 JSON，并将配置传递给匹配的适配器。
+2. 当发送请求到达时，服务在数据库中查找目标渠道，并将其配置 JSON 传递给匹配的适配器。
 3. 适配器构造服务商特定的 API 调用（如邮件的 SMTP 信封、短信的 REST/HMAC 签名请求），并返回标准化结果。
 
 ```mermaid
@@ -76,19 +76,13 @@ classDiagram
     Adapter <|.. TencentAdapter
 ```
 
-## 配置加密
+## 凭证存储与掩码
 
-所有渠道配置以**加密 JSON** 的形式存储在 SQLite 的 `channels` 表中。NotifyHub 使用 **AES-256-GCM** 在写入磁盘前加密配置数据块，并在读取时解密。
+渠道配置以 JSON 形式存储在 SQLite 的 `channels` 表中。应用本身**不加密**配置数据块；管理 API 会将敏感字段（键名包含 `password`、`secret`、`key`、`token`）在列表/详情响应中掩码为四字符前缀加 `****`（短值为 `****`）。
 
-这意味着：
-
-- API 密钥、密码和密钥永远不会以明文形式存储。
-- 加密密钥由你在部署时提供的密钥派生（详见 [Docker 部署](/deployment/docker)）。
-- 即使数据库文件泄露，渠道凭据仍然受到保护。
-
-:::warning
-如果你丢失了加密密钥，所有已存储的渠道配置将无法恢复。请安全地备份密钥。
-:::
+- API 密钥、密码和密钥在管理 API 响应中会被掩码，但它们仍存在于 SQLite 数据库文件中。
+- 请使用文件权限、全盘加密和安全的数据库备份保护数据目录。
+- 局部编辑渠道时会保留已存储的敏感值，除非显式提供非掩码的新值。
 
 ## 默认渠道行为
 
@@ -106,7 +100,7 @@ classDiagram
 
 | 类型 | 服务商 | 状态 | 适配器键 |
 |------|-------------|--------|-------------|
-| 邮件 | SMTP (nodemailer) | 稳定 | `email` |
+| 邮件 | SMTP (lettre) | 稳定 | `email` |
 | 短信 | Twilio | 稳定 | `sms:twilio` |
 | 短信 | 阿里云短信 | 稳定 | `sms:aliyun` |
 | 短信 | 腾讯云短信 | 稳定 | `sms:tencent` |
@@ -120,7 +114,7 @@ classDiagram
 | `id` | TEXT (UUID) | 主键。发送请求中作为 `channelId` 引用。 |
 | `type` | TEXT | 渠道类型：`email` 或 `sms`。 |
 | `name` | TEXT | 可读标签（如 "Production SMTP"）。 |
-| `config` | TEXT | AES-256-GCM 加密的 JSON 数据块，包含服务商凭据。 |
+| `config` | TEXT | 包含服务商凭据的 JSON 对象（管理 API 响应中掩码）。 |
 | `enabled` | BOOLEAN | 设为 `false` 时，发送时将跳过该渠道。 |
 | `isDefault` | BOOLEAN | 该渠道是否为其类型的默认渠道。 |
 | `createdAt` | DATETIME | 创建时间戳。 |

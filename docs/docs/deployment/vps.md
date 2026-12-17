@@ -1,12 +1,12 @@
 ---
 sidebar_position: 8
 title: VPS Deployment
-description: Deploy NotifyHub on a VPS with Node.js, pm2, and nginx.
+description: Deploy NotifyHub on a VPS with Docker Compose or a native Rust binary and nginx.
 ---
 
 # VPS Deployment
 
-Deploy NotifyHub on a Linux VPS (Ubuntu 22.04 / Debian 12) with Node.js, pm2, and nginx.
+Deploy NotifyHub on a Linux VPS (Ubuntu 22.04+ / Debian 12+). The recommended path is Docker Compose with nginx; a native Rust binary + systemd is also supported.
 
 ## Prerequisites
 
@@ -14,83 +14,71 @@ Deploy NotifyHub on a Linux VPS (Ubuntu 22.04 / Debian 12) with Node.js, pm2, an
 - Domain name pointed at your VPS IP
 - Root or sudo access
 - Ports 80 and 443 open
+- Rust 1.88+ and Node.js 20+ (only for native builds)
 
-## Step 1: Install Node.js
-
-```bash
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-sudo apt-get install -y nodejs
-node --version  # v20.x.x
-```
-
-## Step 2: Install pnpm and Clone
+## Option A: Docker Compose (Recommended)
 
 ```bash
-# Install pnpm
-corepack enable
-corepack prepare pnpm@latest --activate
-
-# Clone
 sudo mkdir -p /opt/notifyhub
-sudo chown $USER:$USER /opt/notifyhub
+sudo chown "$USER":"$USER" /opt/notifyhub
 git clone https://github.com/notifyhub/notifyhub.git /opt/notifyhub
-cd /opt/notifyhub
+cd /opt/notifyhub/deploy
 
-# Install and build
-pnpm install
-pnpm build
+cp .env.docker .env
+# Edit .env: set NGINX_PORT, DB_PATH, and a strong JWT_SECRET
+./deploy.sh
 ```
 
-## Step 3: Configure Environment
+Only nginx is exposed (`NGINX_PORT`, default 80). The Rust backend listens internally on 9527. Data (SQLite database, uploads, optional FCM service account) persists under `DB_PATH` (default `/opt/notifyhub/data`). See the Docker deployment page for environment variables and backup details.
+
+## Option B: Native Rust Binary + systemd
 
 ```bash
-cat > /opt/notifyhub/.env << 'EOF'
+# Build server, CLI, and web frontend
+cd /opt/notifyhub/crates
+cargo build --release --bin notifyhub-server
+cd ../web
+corepack enable && pnpm install && pnpm build
+```
+
+Create `/opt/notifyhub/.env`:
+
+```bash
 PORT=9527
 HOST=127.0.0.1
-DATABASE_URL=./data/notify-hub.db
-ADMIN_EMAIL=admin@yourdomain.com
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=change-me-to-a-strong-password
-JWT_SECRET=$(openssl rand -base64 48)
-ENCRYPTION_KEY=$(openssl rand -hex 16)
+DATA_DIR=/opt/notifyhub/data
+JWT_SECRET=$(openssl rand -hex 32)
 CORS_ORIGIN=https://notifyhub.yourdomain.com
-EOF
 ```
 
-:::warning
-Generate strong random strings for `JWT_SECRET` and `ENCRYPTION_KEY`. Never use defaults in production.
-:::
+Create `/etc/systemd/system/notifyhub.service`:
 
-## Step 4: Start with pm2
+```ini
+[Unit]
+Description=NotifyHub Notification Service
+After=network.target
+
+[Service]
+Type=simple
+User=notifyhub
+WorkingDirectory=/opt/notifyhub
+EnvironmentFile=/opt/notifyhub/.env
+ExecStart=/opt/notifyhub/crates/target/release/notifyhub-server
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ```bash
-sudo npm install -g pm2
-
-cd /opt/notifyhub
-pm2 start server/dist/index.js --name "notifyhub"
-
-pm2 save
-pm2 startup systemd
-# Run the command pm2 outputs
+sudo systemctl daemon-reload
+sudo systemctl enable --now notifyhub
 ```
 
-### Useful pm2 Commands
+## Nginx Reverse Proxy
 
-| Command | Description |
-|---|---|
-| `pm2 status` | Process status |
-| `pm2 logs notifyhub` | Live logs |
-| `pm2 restart notifyhub` | Restart |
-| `pm2 stop notifyhub` | Stop |
-| `pm2 monit` | Real-time dashboard |
-
-## Step 5: Nginx Reverse Proxy
-
-```bash
-sudo apt-get install -y nginx
-```
-
-Create `/etc/nginx/sites-available/notifyhub`:
+Terminate TLS with nginx/certbot and proxy to the backend. Ensure SSE/WebSocket paths are not buffered:
 
 ```nginx
 server {
@@ -101,132 +89,46 @@ server {
         proxy_pass http://127.0.0.1:9527;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
+        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
         client_max_body_size 10m;
-    }
-
-    # Uploaded files (images, PDFs, etc.)
-    location /uploads/ {
-        proxy_pass http://127.0.0.1:9527;
-        proxy_set_header Host $host;
-        proxy_cache_valid 200 1d;
     }
 }
 ```
 
-Enable and restart:
+Then install Certbot and issue a certificate:
 
 ```bash
-sudo ln -s /etc/nginx/sites-available/notifyhub /etc/nginx/sites-enabled/
-sudo rm -f /etc/nginx/sites-enabled/default
-sudo nginx -t
-sudo systemctl restart nginx
-```
-
-## Step 6: SSL with Let's Encrypt
-
-```bash
-sudo apt-get install -y certbot python3-certbot-nginx
+sudo apt-get install -y nginx certbot python3-certbot-nginx
 sudo certbot --nginx -d notifyhub.yourdomain.com
-sudo certbot renew --dry-run  # verify auto-renewal
 ```
 
-Your site is now at `https://notifyhub.yourdomain.com`.
-
-## Systemd Alternative
-
-If you prefer systemd over pm2:
-
-```ini
-# /etc/systemd/system/notifyhub.service
-[Unit]
-Description=NotifyHub Notification Service
-After=network.target
-
-[Service]
-Type=simple
-User=notifyhub
-WorkingDirectory=/opt/notifyhub
-ExecStart=/usr/bin/node server/dist/index.js
-Restart=on-failure
-RestartSec=10
-EnvironmentFile=/opt/notifyhub/.env
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable notifyhub
-sudo systemctl start notifyhub
-```
-
-:::note
-Use either pm2 or systemd, not both.
-:::
+The server health endpoint is `GET /api/health` (returns status and version).
 
 ## Backup Strategy
 
-SQLite is a single file — backups are simple.
-
-### Manual
+The data directory contains `notifyhub.db`, `uploads/`, and optionally `fcm-service-account.json`.
 
 ```bash
-cp /opt/notifyhub/data/notify-hub.db /opt/notifyhub/backups/backup-$(date +%Y%m%d).db
+# Consistent SQLite backup while the server is running
+sqlite3 /opt/notifyhub/data/notifyhub.db \
+  ".backup '/opt/notifyhub/backups/notifyhub-$(date +%Y%m%d-%H%M%S).db'"
+
+# Include uploads/FCM config in a full backup
+tar czf /opt/notifyhub/backups/uploads-$(date +%Y%m%d).tar.gz -C /opt/notifyhub/data uploads
 ```
 
-### Automated with cron
+Add a cron job to keep the last 30 daily backups.
 
-```bash
-mkdir -p /opt/notifyhub/backups
-```
+## Monitoring and Security
 
-```bash
-# /opt/notifyhub/backup.sh
-#!/bin/bash
-sqlite3 /opt/notifyhub/data/notify-hub.db \
-  ".backup /opt/notifyhub/backups/backup-$(date +%Y%m%d-%H%M%S).db"
-# Keep last 30 backups
-ls -t /opt/notifyhub/backups/backup-*.db | tail -n +31 | xargs -r rm
-```
-
-```cron
-0 3 * * * /opt/notifyhub/backup.sh
-```
-
-## Monitoring
-
-### Logs
-
-```bash
-# pm2
-pm2 logs notifyhub --lines 200
-
-# systemd
-sudo journalctl -u notifyhub -f
-```
-
-### Health Check
-
-```bash
-curl http://127.0.0.1:9527/health
-```
-
-Set up external monitoring (UptimeRobot, Healthchecks.io) to alert on downtime.
-
-## Firewall
-
-```bash
-sudo ufw allow OpenSSH
-sudo ufw allow 'Nginx Full'
-sudo ufw enable
-```
-
-:::caution
-Never expose port 9527 directly. Always route through nginx.
-:::
+- Check `GET /api/health` from an external monitor.
+- View logs with `docker compose logs -f` or `journalctl -u notifyhub -f` depending on the install method.
+- Keep port 9527 bound to loopback or the Docker internal network; expose only nginx (80/443).
+- Use a strong `JWT_SECRET`; changing it invalidates all existing JWTs.
+- Protect the data directory; SQLite contains channel credentials and message data. Use restrictive permissions and full-disk encryption.

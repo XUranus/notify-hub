@@ -11,12 +11,12 @@ Every request to the NotifyHub public API requires a bearer token. Keys control 
 ## Key Structure
 
 ```text
-nh_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
+nfkey_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
 ```
 
 | Part | Description |
 |---|---|
-| `nh_` | Fixed prefix identifying it as a NotifyHub key |
+| `nfkey_` | Fixed prefix identifying it as a NotifyHub key |
 | `a1b2c3...o5p6` | 32-character nanoid string (URL-safe, cryptographically random) |
 
 Each key carries the following metadata:
@@ -25,13 +25,17 @@ Each key carries the following metadata:
 |---|---|---|
 | `id` | number | Internal token ID |
 | `name` | string | Human-readable label |
-| `token` | string | The full bearer key (shown only once at creation) |
+| `token` | string | Bearer key value (returned to its owner/admin by authenticated token endpoints) |
 | `scopes` | string[] | Channel types this key may use: `email`, `sms`, `push` |
 | `rateLimit` | number | Max requests per minute (sliding window) |
-| `ipWhitelist` | string[] | Allowed source IPs; empty means no restriction |
+| `ipWhitelist` | string[] \| null | Allowed source IPs or CIDR ranges; empty/null means no restriction |
 | `enabled` | boolean | Whether the key is active |
-| `userId` | number | Owner of this key |
-| `lastUsedAt` | string \| null | ISO timestamp of last API call |
+| `lastUsedAt` | number \| null | Unix timestamp of the last API call |
+| `createdAt` | number | Unix timestamp of creation |
+
+Each user can create at most **5 API keys**. Keys can optionally expire; the creation request
+accepts `expiresIn` with values `1d`, `7d`, `30d`, `365d`, or `never` (default: `never`).
+The creation response includes `expiresAt` as a Unix timestamp, or `null` for non-expiring keys.
 
 ## Creating Keys
 
@@ -40,19 +44,20 @@ Each key carries the following metadata:
 1. Log in to the NotifyHub dashboard.
 2. Go to **API Keys** in the sidebar.
 3. Click **Create Key**.
-4. Configure name, scopes, and rate limit.
-5. **Copy the key immediately** — it is shown only once.
+4. Configure name, scopes, rate limit, and optional expiry.
+5. **Copy the key to a secret manager** — authenticated owners/admins can view token values again, so treat them as sensitive credentials.
 
 ### Via API
 
 ```bash
-curl -X POST http://localhost:9527/api/admin/tokens \
+curl -X POST http://localhost:9527/api/user/tokens \
   -H "Authorization: Bearer <your-jwt>" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Production Backend",
     "scopes": ["email", "sms"],
-    "rateLimit": 120
+    "rateLimit": 120,
+    "expiresIn": "30d"
   }'
 ```
 
@@ -64,15 +69,16 @@ Response:
   "data": {
     "id": 4,
     "name": "Production Backend",
-    "token": "nh_x9y8z7w6v5u4t3s2r1q0p9o8n7m6l5k4",
+    "token": "nfkey_x9y8z7w6v5u4t3s2r1q0p9o8n7m6l5k4",
     "scopes": ["email", "sms"],
-    "rateLimit": 120
+    "rateLimit": 120,
+    "expiresAt": 1734739200
   }
 }
 ```
 
 :::warning
-The `token` field is returned only once, at creation time. Store it securely. If lost, create a new key and revoke the old one.
+Treat API keys as secrets. Token values are available to the owner/admin through authenticated token endpoints and the management UI. Store them securely, and rotate or revoke them immediately if exposed.
 :::
 
 ## Key Scopes
@@ -95,7 +101,7 @@ If a request tries to send through a channel not in the key's scopes, the API re
 
 ## Rate Limiting
 
-Each key has a per-minute rate limit enforced with a sliding window algorithm. When exceeded, the API returns `429 Too Many Requests` with a `Retry-After` header.
+Each key has a per-minute rate limit enforced with a sliding window algorithm. When exceeded, the API returns `429 Too Many Requests` with a `Retry-After` header. Batch sends reserve one unit per message in the batch, so a batch cannot bypass the per-minute quota.
 
 ```text
 Rate Limit: 60 requests/minute
@@ -118,13 +124,13 @@ Rate Limit: 60 requests/minute
 
 ## IP Whitelisting
 
-When configured, the API only accepts requests from those IPs. All others receive `403 Forbidden`.
+When configured, the API only accepts requests from matching IPs or CIDR ranges. All others receive `403 Forbidden`.
 
 ```json
-{ "ipWhitelist": ["203.0.113.10", "198.51.100.5"] }
+{ "ipWhitelist": ["203.0.113.10", "192.168.1.0/24", "2001:db8::/32"] }
 ```
 
-An empty array means no IP restriction.
+An empty array or `null` means no IP restriction. Both IPv4 and IPv6 exact addresses and CIDR prefixes are supported.
 
 :::tip
 Use IP whitelisting for production backend services with static IPs. For development, leave it empty.
@@ -166,7 +172,7 @@ graph LR
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "email",
@@ -225,7 +231,9 @@ def send_notification(to: str, subject: str, body: str) -> dict:
 |---|---|---|---|
 | List keys | GET | `/api/user/tokens` | JWT (admin sees all, user sees own) |
 | Create key | POST | `/api/user/tokens` | JWT |
+| Get key | GET | `/api/user/tokens/:id` | JWT (owner or admin) |
 | Update key | PUT | `/api/user/tokens/:id` | JWT (owner or admin) |
+| Rotate key | POST | `/api/user/tokens/:id/rotate` | JWT (owner or admin) |
 | Delete key | DELETE | `/api/user/tokens/:id` | JWT (owner or admin) |
 
-A disabled key (`enabled: false`) rejects all requests with `401 Unauthorized`. Re-enable by setting `enabled` back to `true`.
+Rotating a key replaces its value immediately; the old value stops working right away. A disabled key (`enabled: false`) returns `403 Forbidden` (`token is disabled`), and an expired key returns `401 Unauthorized` (`token has expired`).

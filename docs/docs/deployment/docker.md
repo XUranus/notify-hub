@@ -13,116 +13,54 @@ The fastest way to run NotifyHub is with Docker. A single `docker compose up` st
 ```bash
 # Clone the repository
 git clone https://github.com/notifyhub/notifyhub.git
-cd notifyhub
+cd notifyhub/deploy
 
 # Create your environment file
-cp .env.example .env
-# Edit .env with your settings (see Environment Variables below)
+cp .env.docker .env
+# Set JWT_SECRET and review ports/paths in .env
 
-# Start the stack
-docker compose -f deploy/docker-compose.yml up -d
-
-# Check it's running
-curl http://localhost:9527/health
+# Build the web frontend, backend image, and start nginx + backend
+./deploy.sh
 ```
 
-The service is available at `http://localhost:9527`. Log in with the admin credentials from `.env`.
+The default public endpoint is `http://localhost:${NGINX_PORT:-80}`. Nginx proxies `/api/*` and `/uploads/*` to the internal Rust backend on port 9527; only nginx exposes a public port.
 
-## Dockerfile Explained
+## Docker Build
 
-The Dockerfile uses a **multi-stage build** to keep the production image small.
+The deployment uses a **two-service Compose stack**:
 
-```mermaid
-graph LR
-    subgraph "Stage 1: Frontend"
-        A[Node.js 20] --> B[Install deps]
-        B --> C[Vite build]
-        C --> D[Static files]
-    end
-    subgraph "Stage 2: Backend"
-        E[Node.js 20] --> F[Install deps]
-        F --> G[TypeScript build]
-        G --> H[Compiled JS]
-    end
-    subgraph "Stage 3: Production"
-        I[Node.js 20 slim] --> J[Copy backend]
-        I --> K[Copy frontend]
-        J --> L[Final image]
-        K --> L
-    end
-    D --> K
-    H --> J
-```
+- **`nginx`**: serves the built React/Vite frontend and reverse-proxies API/SSE/WebSocket/upload requests to the backend.
+- **`backend`**: Rust `notifyhub-server` binary built in a `rust:1.88-bookworm` builder stage and run on `debian:bookworm-slim` with `/app/data` mounted for SQLite, uploads, and FCM credentials.
 
-| Stage | What it does | Base |
-|---|---|---|
-| `frontend` | Install deps, run `vite build` → static assets | `node:20-alpine` |
-| `backend` | Install deps, run `tsc` → compiled JS | `node:20-alpine` |
-| `production` | Copy compiled JS + static files into slim runtime | `node:20-slim` |
-
-Dev dependencies (TypeScript, Vite, etc.) are **not** in the final image.
+Dev dependencies and Rust build artifacts are not included in the final backend image. The server health check is `GET /api/health`.
 
 ## docker-compose.yml
 
-```yaml
-services:
-  notifyhub:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    container_name: notifyhub
-    restart: unless-stopped
-    ports:
-      - "9527:9527"
-    env_file:
-      - ../.env
-    volumes:
-      - notifyhub-data:/app/data
-
-volumes:
-  notifyhub-data:
-    driver: local
-```
+The repository's `deploy/docker-compose.yml` defines an internal backend and a public nginx reverse proxy, with a named/he host data path for SQLite and uploads. See `deploy/README.md` for the full deployment matrix and nginx behavior.
 
 ## Environment Variables
 
-Create a `.env` file in the project root:
+Create `.env` in `deploy/` (based on `deploy/.env.docker`):
 
 ```bash
-# Server
-PORT=9527
-HOST=0.0.0.0
-
-# Database (path inside the container)
-DATABASE_URL=./data/notify-hub.db
-
-# Admin account (created on first run)
-ADMIN_EMAIL=admin@notifyhub.local
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=change-me-to-a-strong-password
-
-# Security (auto-generated if not set, but set for persistence)
-JWT_SECRET=your-random-64-char-string
-ENCRYPTION_KEY=your-random-32-char-string
-
-# CORS
-CORS_ORIGIN=*
+NGINX_PORT=80
+DB_PATH=/opt/notifyhub/data
+JWT_SECRET=replace-with-a-strong-random-secret
+FCM_SERVICE_ACCOUNT_PATH=/app/data/fcm-service-account.json
 ```
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `PORT` | No | `9527` | Port the server listens on |
-| `HOST` | No | `0.0.0.0` | Bind address |
-| `DATABASE_URL` | No | `./data/notify-hub.db` | SQLite file path |
-| `ADMIN_EMAIL` | No | `admin@notifyhub.local` | Initial admin email |
-| `ADMIN_USERNAME` | No | `admin` | Initial admin username |
-| `ADMIN_PASSWORD` | No | `admin123` | Initial admin password |
-| `JWT_SECRET` | No | auto-generated | Secret for signing JWTs |
-| `ENCRYPTION_KEY` | No | auto-generated | Key for encrypting credentials |
-| `CORS_ORIGIN` | No | `*` | Allowed CORS origins |
+| `NGINX_PORT` | No | `80` | Public-facing port exposed by nginx |
+| `DB_PATH` | No | `/opt/notifyhub/data` | Host directory mounted at `/app/data` for SQLite DB, uploads, and FCM credentials |
+| `JWT_SECRET` | Yes in Compose | none | Secret for signing JWTs; Compose refuses to start without it |
+| `FCM_SERVICE_ACCOUNT_PATH` | No | `/app/data/fcm-service-account.json` | Optional Firebase service-account JSON path (inside container); unset/absent disables FCM |
+| `RUST_LOG` | No | `info` | Rust server log filter |
+
+The internal backend also supports `PORT`, `HOST`, `DATA_DIR`, `DATABASE_URL` (SQLite file path, default `${DATA_DIR}/notifyhub.db`), `FCM_SERVICE_ACCOUNT_JSON`, and `CORS_ORIGIN`. The default admin account is created on first run as `admin` / `admin123`; change the password immediately.
 
 :::warning
-Change `ADMIN_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY` before deploying to production.
+Set a strong `JWT_SECRET` in production. If unset, the server generates a random secret on startup, invalidating all JWTs after each restart.
 :::
 
 ## Volume Mounting
@@ -138,7 +76,7 @@ volumes:
 
 ```bash
 # Copy the database out of the container
-docker cp notifyhub:/app/data/notify-hub.db ./backup-$(date +%Y%m%d).db
+docker cp notifyhub-server:/app/data/notifyhub.db ./backup-$(date +%Y%m%d).db
 ```
 
 ### Bind Mount Alternative
@@ -182,10 +120,10 @@ server {
 ## Health Check
 
 ```http
-GET /health
+GET /api/health
 ```
 
-Returns `200 OK` with `{ "status": "ok" }`.
+Returns `200 OK` with `{ "success": true, "data": { "status": "ok", "version": "..." } }`.
 
 ## Updating
 
@@ -196,12 +134,12 @@ docker compose -f deploy/docker-compose.yml down
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-The database lives in the volume and persists across upgrades.
+The SQLite database, uploads, and FCM credentials live under `DATA_DIR` (default `/app/data`) and persist across upgrades.
 
 :::tip
 Back up before upgrading:
 ```bash
-docker cp notifyhub:/app/data/notify-hub.db ./pre-upgrade-backup.db
+docker cp notifyhub-server:/app/data/notifyhub.db ./pre-upgrade-backup.db
 ```
 :::
 

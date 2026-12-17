@@ -23,8 +23,8 @@ Every request must include a valid token in the `Authorization` header. Two auth
 
 | Method | Header Value | Description |
 |--------|-------------|-------------|
-| **API Key** | `Bearer nh_xxxxxxxx` | Long-lived key with channel scopes, rate limits, and IP whitelists. Created via [Admin API](./admin#token-management). |
-| **JWT** | `Bearer eyJxxxxx.xxxx.xxxx` | Short-lived token from [login](./user#login). No scope restrictions. |
+| **API Key** | `Bearer nfkey_xxxxxxxx` | Long-lived key with channel scopes, rate limits, and IP whitelists. Created via the [User API](./user#token-management) or the admin dashboard. |
+| **JWT** | `Bearer eyJxxxxx.xxxx.xxxx` | Short-lived token from [login](./user#login-client). No scope restrictions. |
 
 API keys carry one or more **scopes** that determine which channel types the key is allowed to send through:
 
@@ -54,10 +54,10 @@ All field names are **camelCase** in JSON.
 | `channel` | `string` | **Yes** | — | Channel type: `email`, `sms`, or `push`. |
 | `to` | `string` | **Yes** | — | Recipient address: email address, phone number, or push client UUID (`*` for broadcast). |
 | `subject` | `string` | No | `null` | Message subject (mainly for email). |
-| `body` | `string` | No* | `null` | Message body text. *At least one of `body` or `template` is required. |
+| `body` | `string` | No* | `null` | Message body text. *At least one of `body`, `template`, or `attachment` is required. |
 | `template` | `string` | No | `null` | Template name to render. Looked up in the templates table. |
 | `variables` | `object` | No | `null` | Key-value pairs for `{{var}}` / `{{var \| default:"value"}}` template substitution. |
-| `idempotencyKey` | `string` | No | `null` | Unique key for deduplication. See [Idempotency](#idempotency-keys). |
+| `idempotencyKey` | `string` | No | `null` | Deduplication key scoped to the current user. See [Idempotency](#idempotency-keys). |
 | `topic` | `string` | No | `null` | Topic name (resolved to topic ID scoped to the authenticated user). |
 | `tags` | `string[]` | No | `[]` | Arbitrary tags for categorization. |
 | `priority` | `number` | No | `0` | Priority level (higher = delivered first). |
@@ -66,6 +66,7 @@ All field names are **camelCase** in JSON.
 | `scheduledAt` | `string` | No | `null` | Absolute delivery time: `"YYYY-MM-DD HH:MM:SS"` or `"YYYY-MM-DDTHH:MM:SS"`. |
 | `delay` | `string` | No | `null` | Relative delay: `30s`, `5m`, `1h`, `2d`, `1w`. Or absolute: `"YYYY-MM-DD HH:MM:SS"`. |
 | `attachment` | `object` | No | `null` | File attachment. See [Attachments](#attachments). |
+| `level` | `string` | No | `"info"` | Severity: `info`, `warning`, `error`, `critical`, or `debug`. Controls client notification behavior. |
 
 #### Attachment Object
 
@@ -79,11 +80,12 @@ Either `url` or `data` must be provided.
 
 ### Validation Rules
 
-1. At least one of `body` or `template` must be non-null → `400 "either body or template is required"`
+1. At least one of `body`, `template`, or `attachment` must be non-null → `400 "body, template, or attachment is required"`
 2. `channel` must be `email`, `sms`, or `push` → `400 "invalid channel type: <value>"`
 3. If `template` is provided but not found → `404 "template '<name>' not found"`
 4. If `scheduledAt` format is invalid → `400 "invalid datetime format: <value>"`
 5. If `delay` format is invalid → `400 "invalid delay format: <value>"`
+6. If `level` is provided, it must be one of `info`, `warning`, `error`, `critical`, or `debug` → `400 "unknown level '<value>': expected one of info, warning, error, critical, debug"`
 
 ### Response
 
@@ -111,7 +113,7 @@ Either `url` or `data` must be provided.
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "push",
@@ -132,7 +134,7 @@ curl -X POST http://localhost:9527/api/v1/send \
 const response = await fetch("http://localhost:9527/api/v1/send", {
   method: "POST",
   headers: {
-    Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -161,7 +163,7 @@ import requests
 response = requests.post(
     "http://localhost:9527/api/v1/send",
     headers={
-        "Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         "Content-Type": "application/json",
     },
     json={
@@ -207,7 +209,7 @@ func main() {
 
 	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequest("POST", "http://localhost:9527/api/v1/send", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+	req.Header.Set("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
@@ -231,7 +233,7 @@ $ch = curl_init('http://localhost:9527/api/v1/send');
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => [
-        'Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        'Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
         'Content-Type: application/json',
     ],
     CURLOPT_POSTFIELDS => json_encode([
@@ -264,7 +266,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new();
     let resp = client
         .post("http://localhost:9527/api/v1/send")
-        .header("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        .header("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         .json(&json!({
             "channel": "push",
             "to": "device-uuid-1234",
@@ -328,7 +330,7 @@ Enqueue up to **100 messages** in a single request. Each message is processed in
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send/batch \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "messages": [
@@ -360,7 +362,7 @@ curl -X POST http://localhost:9527/api/v1/send/batch \
 const response = await fetch("http://localhost:9527/api/v1/send/batch", {
   method: "POST",
   headers: {
-    Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -391,7 +393,7 @@ import requests
 response = requests.post(
     "http://localhost:9527/api/v1/send/batch",
     headers={
-        "Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         "Content-Type": "application/json",
     },
     json={
@@ -434,7 +436,7 @@ func main() {
 
 	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequest("POST", "http://localhost:9527/api/v1/send/batch", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+	req.Header.Set("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, _ := http.DefaultClient.Do(req)
@@ -455,7 +457,7 @@ $ch = curl_init('http://localhost:9527/api/v1/send/batch');
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => [
-        'Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        'Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
         'Content-Type: application/json',
     ],
     CURLOPT_POSTFIELDS => json_encode([
@@ -487,7 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new();
     let resp = client
         .post("http://localhost:9527/api/v1/send/batch")
-        .header("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        .header("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         .json(&json!({
             "messages": [
                 {"channel": "email", "to": "alice@example.com", "subject": "Batch", "body": "Hello Alice!"},
@@ -570,8 +572,9 @@ Pass a unique `idempotencyKey` to prevent duplicate sends:
 ```
 
 **Behavior:**
-- If a message with the same key already exists, the API returns the existing message's ID.
-- Keys are unique system-wide, not per-token or per-channel.
+- If a message with the same `(userId, idempotencyKey)` already exists, the API returns the existing message's ID and status.
+- Keys are unique **per user**, not system-wide, per-token, or per-channel. Two different users can use the same key; one user's keys are shared across all of their tokens and channels.
+- Concurrent requests with the same user/key are resolved by the database unique constraint: the losing request returns the winning message ID.
 - Checked **before** template resolution.
 
 ---
@@ -623,7 +626,7 @@ When both `scheduledAt` and `delay` are provided, `scheduledAt` takes precedence
 
 ```bash
 curl -X POST http://localhost:9527/api/user/upload \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -F "file=@report.pdf"
 ```
 
@@ -689,10 +692,11 @@ The `format` field tells clients how to render the `body`:
 
 | HTTP | Error | Description |
 |------|-------|-------------|
-| `400` | `either body or template is required` | Neither `body` nor `template` provided. |
+| `400` | `body, template, or attachment is required` | None of `body`, `template`, or `attachment` provided. |
 | `400` | `invalid channel type: <value>` | `channel` is not `email`, `sms`, or `push`. |
 | `400` | `invalid datetime format: <value>` | `scheduledAt` format is invalid. |
 | `400` | `invalid delay format: <value>` | `delay` format is invalid. |
+| `400` | `unknown level '<value>'...` | `level` is not a supported severity. |
 | `400` | `invalid json: <detail>` | Request body is not valid JSON. |
 | `401` | `missing Authorization header` | No `Authorization` header. |
 | `401` | `invalid API token` | Token does not exist in database. |
@@ -707,7 +711,7 @@ The `format` field tells clients how to render the `body`:
 
 ## Rate Limiting
 
-Rate limits are enforced **per API key** using a sliding window (1-minute window, default 100 req/min).
+Rate limits are enforced **per API key** using a sliding window (1-minute window, default 100 req/min). Batch sends reserve one request unit per message, so a batch request is charged for every message it contains.
 
 When exceeded: `429 Too Many Requests` with `Retry-After` header.
 

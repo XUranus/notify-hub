@@ -130,7 +130,7 @@ Reviewers will check:
 
 ### Security
 
-- Never store secrets in plaintext. Channel credentials must be encrypted with AES-256-GCM before writing to the database.
+- Never log or expose channel credentials. Admin API responses must mask sensitive channel fields, and the SQLite data directory must be protected with filesystem permissions/encryption.
 - Never log tokens, passwords, or encryption keys.
 - Validate and sanitize all user input.
 - Use `argon2` or `bcrypt` for password hashing.

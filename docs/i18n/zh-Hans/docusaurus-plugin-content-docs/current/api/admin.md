@@ -39,7 +39,7 @@ JWT 通过[登录](#登录)端点获取，包含以下载荷：
 - **角色：** `admin`（完全访问权限）或 `user`（有限访问权限）
 
 :::note
-用户管理端点（`/api/admin/users`）需要 `admin` 角色。所有其他管理端点对任何已认证用户开放。
+所有管理端点都需要 `admin` 角色（登录/注册/改密等认证端点除外）。普通用户请使用 `/api/user/*` 端点。
 :::
 
 ---
@@ -141,7 +141,7 @@ if result["success"]:
 
 ### 注册
 
-<span className="method-badge method-post">POST</span> `/api/admin/register`
+<span className="method-badge method-post">POST</span> `/api/auth/register`
 
 创建新的用户账户。新注册用户默认分配 `user` 角色。
 
@@ -180,7 +180,7 @@ if result["success"]:
 
 ### 修改密码
 
-<span className="method-badge method-post">POST</span> `/api/admin/change-password`
+<span className="method-badge method-post">POST</span> `/api/auth/change-password`
 
 修改当前已认证用户的密码。需要 JWT 认证。
 
@@ -209,13 +209,13 @@ if result["success"]:
 
 ## 渠道管理
 
-渠道是在你的 NotifyHub 实例中配置的投递供应商（例如用于邮件的 SMTP 服务器、用于短信的 Twilio）。渠道配置以加密形式存储。
+渠道是在你的 NotifyHub 实例中配置的投递供应商（例如用于邮件的 SMTP 服务器、用于短信的 Twilio）。渠道配置以 JSON 形式存储在 SQLite 中；敏感字段会在管理 API 响应中被掩码。
 
 ### 获取渠道列表
 
 <span className="method-badge method-get">GET</span> `/api/admin/channels`
 
-获取所有已配置的渠道。敏感字段（密码、密钥、密钥）以 `***` 掩码显示。
+获取所有已配置的渠道。敏感字段（密码、密钥、密钥）在管理 API 响应中以四字符前缀加 `****`（短值则为 `****`）掩码显示。
 
 **查询参数：**
 
@@ -238,7 +238,7 @@ if result["success"]:
         "port": 587,
         "secure": true,
         "username": "noreply@example.com",
-        "password": "***",
+        "password": "pass****",
         "fromAddress": "noreply@example.com",
         "fromName": "NotifyHub"
       },
@@ -269,7 +269,7 @@ if result["success"]:
 
 <span className="method-badge method-post">POST</span> `/api/admin/channels`
 
-创建新渠道。`config` 对象会根据渠道类型的 schema 进行验证，并以加密形式存储。
+创建新渠道。`config` 对象会根据渠道类型的 schema 进行验证并存储在数据库中。
 
 **请求体：**
 
@@ -501,13 +501,17 @@ print(f"Created channel ID: {response.json()['data']['id']}")
 
 ## 令牌管理
 
-API 令牌用于应用程序向[发送 API](./send) 和[消息 API](./messages) 进行认证。每个令牌都有作用域、速率限制和可选的 IP 白名单。
+API 令牌用于应用程序向[发送 API](./send) 和[消息 API](./messages) 认证。每个令牌可配置渠道作用域、速率限制、可选 IP 白名单和可选过期时间。
+
+:::note
+令牌管理端点位于 [User API](./user#token-management) 的 `/api/user/tokens`。管理员可查看和管理所有令牌，普通用户只能管理自己的令牌。每个用户最多拥有 5 个令牌。
+:::
 
 ### 获取令牌列表
 
-<span className="method-badge method-get">GET</span> `/api/admin/tokens`
+<span className="method-badge method-get">GET</span> `/api/user/tokens`
 
-获取所有 API 令牌。管理员用户可以看到所有令牌；普通用户只能看到自己的令牌。在列表视图中令牌值会被掩码处理。
+获取 API 令牌。管理员可查看所有令牌，普通用户只能查看自己的令牌。已认证的所有者/管理员会收到令牌值，请将响应视为敏感信息。
 
 **响应 -- 200 OK：**
 
@@ -517,9 +521,8 @@ API 令牌用于应用程序向[发送 API](./send) 和[消息 API](./messages) 
   "data": [
     {
       "id": 1,
-      "userId": 1,
       "name": "Production App",
-      "token": "nh_aBcDe***",
+      "token": "nfkey_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345",
       "scopes": ["email", "sms"],
       "rateLimit": 100,
       "ipWhitelist": null,
@@ -535,9 +538,9 @@ API 令牌用于应用程序向[发送 API](./send) 和[消息 API](./messages) 
 
 ### 获取令牌详情
 
-<span className="method-badge method-get">GET</span> `/api/admin/tokens/:id`
+<span className="method-badge method-get">GET</span> `/api/user/tokens/:id`
 
-获取单个令牌的**完整值**。普通用户只能查看自己的令牌。
+获取单个令牌的值、作用域、速率限制、白名单和状态。普通用户只能查看自己的令牌。
 
 **路径参数：**
 
@@ -549,9 +552,9 @@ API 令牌用于应用程序向[发送 API](./send) 和[消息 API](./messages) 
 
 ### 创建令牌
 
-<span className="method-badge method-post">POST</span> `/api/admin/tokens`
+<span className="method-badge method-post">POST</span> `/api/user/tokens`
 
-创建新的 API 令牌。完整令牌值**仅在创建时返回**——之后无法再获取。
+创建新的 API 令牌。完整令牌值会在响应中返回，也可由所有者/管理员通过已认证的令牌接口获取。
 
 **请求体：**
 
@@ -559,73 +562,26 @@ API 令牌用于应用程序向[发送 API](./send) 和[消息 API](./messages) 
 | -------------- | ---------- | ---- | ------------------------------------------------------------- |
 | `name`         | `string`   | 是   | 可读名称（1--100 个字符）。                                   |
 | `scopes`       | `string[]` | 否   | 渠道类型数组。默认值：`["email", "sms", "push"]`。            |
-| `rateLimit`    | `number`   | 否   | 每分钟最大请求数。默认值：`100`。范围：1--10,000。            |
-| `ipWhitelist`  | `string[]` | 否   | 允许的 IP 地址数组。`null` 或空表示无限制。                   |
+| `rateLimit`    | `number`   | 否   | 每分钟最大请求数。默认值：`100`。                             |
+| `ipWhitelist`  | `string[]` | 否   | 允许的 IP 地址/CIDR 网段数组。`null` 或空表示不限制。         |
+| `expiresIn`    | `string`   | 否   | `1d`、`7d`、`30d`、`365d` 或 `never`。默认 `never`。          |
 
-<Tabs>
-<TabItem value="curl" label="curl">
+**请求示例（cURL）：**
 
 ```bash
-curl -X POST http://localhost:9527/api/admin/tokens \
+curl -X POST http://localhost:9527/api/user/tokens \
   -H "Authorization: Bearer <jwt>" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "CI Pipeline",
     "scopes": ["email"],
     "rateLimit": 50,
-    "ipWhitelist": ["10.0.0.1", "192.168.1.0/24"]
+    "ipWhitelist": ["10.0.0.1", "192.168.1.0/24"],
+    "expiresIn": "30d"
   }'
 ```
 
-</TabItem>
-<TabItem value="javascript" label="JavaScript">
-
-```javascript
-const response = await fetch("http://localhost:9527/api/admin/tokens", {
-  method: "POST",
-  headers: {
-    Authorization: `Bearer ${jwt}`,
-    "Content-Type": "application/json",
-  },
-  body: JSON.stringify({
-    name: "CI Pipeline",
-    scopes: ["email"],
-    rateLimit: 50,
-    ipWhitelist: ["10.0.0.1", "192.168.1.0/24"],
-  }),
-});
-
-const result = await response.json();
-// IMPORTANT: Save this token -- it cannot be retrieved again
-console.log("New token:", result.data.token);
-```
-
-</TabItem>
-<TabItem value="python" label="Python">
-
-```python
-import requests
-
-response = requests.post(
-    "http://localhost:9527/api/admin/tokens",
-    headers={"Authorization": f"Bearer {jwt}"},
-    json={
-        "name": "CI Pipeline",
-        "scopes": ["email"],
-        "rateLimit": 50,
-        "ipWhitelist": ["10.0.0.1", "192.168.1.0/24"],
-    },
-)
-
-result = response.json()
-# IMPORTANT: Save this token -- it cannot be retrieved again
-print(f"New token: {result['data']['token']}")
-```
-
-</TabItem>
-</Tabs>
-
-**响应 -- 201 Created：**
+**响应 -- 200 OK：**
 
 ```json
 {
@@ -633,22 +589,23 @@ print(f"New token: {result['data']['token']}")
   "data": {
     "id": 5,
     "name": "CI Pipeline",
-    "token": "nh_xK9mNb2pQr4sTu6vWy8xAz0bCd1eFg3h",
+    "token": "nfkey_xK9mNb2pQr4sTu6vWy8xAz0bCd1eFg3h",
     "scopes": ["email"],
-    "rateLimit": 50
+    "rateLimit": 50,
+    "expiresAt": 1734739200
   }
 }
 ```
 
 :::warning
-创建后请立即保存令牌值。出于安全原因，完整令牌值仅显示一次，**无法**在之后获取。列表端点只显示掩码前缀。
+请将 API Key 视为敏感凭据。所有者/管理员可通过已认证接口和管理后台获取令牌值；泄露后立即轮换或吊销。每个用户最多 5 个令牌。
 :::
 
 ---
 
 ### 更新令牌
 
-<span className="method-badge method-put">PUT</span> `/api/admin/tokens/:id`
+<span className="method-badge method-put">PUT</span> `/api/user/tokens/:id`
 
 更新令牌设置。所有字段都是可选的。普通用户只能更新自己的令牌。
 
@@ -664,23 +621,29 @@ print(f"New token: {result['data']['token']}")
 | ------------- | ------------------ | ---- | ------------------------------------------ |
 | `name`        | `string`           | 否   | 新名称。                                   |
 | `scopes`      | `string[]`         | 否   | 新的作用域数组。                           |
-| `rateLimit`   | `number`           | 否   | 新的速率限制（1--10,000）。                |
-| `ipWhitelist` | `string[] \| null` | 否   | 新的 IP 白名单。`null` 表示移除限制。      |
+| `rateLimit`   | `number`           | 否   | 新的速率限制（每分钟）。                   |
+| `ipWhitelist` | `string[] \| null` | 否   | 新 IP/CIDR 白名单。`null` 或空移除限制。    |
 | `enabled`     | `boolean`          | 否   | 启用或禁用令牌。                           |
 
-**响应 -- 200 OK：**
+**响应 -- 200 OK：** 返回更新后的令牌对象。
 
-```json
-{ "success": true }
-```
+---
+
+### 轮换令牌
+
+<span className="method-badge method-post">POST</span> `/api/user/tokens/:id/rotate`
+
+为已有令牌生成新的令牌值。旧值立即失效；名称、作用域、速率限制、白名单和过期时间保留。
+
+**响应 -- 200 OK：** 返回包含新 `token` 值的 `TokenCreatedResponse`。
 
 ---
 
 ### 删除令牌
 
-<span className="method-badge method-delete">DELETE</span> `/api/admin/tokens/:id`
+<span className="method-badge method-delete">DELETE</span> `/api/user/tokens/:id`
 
-永久删除 API 令牌。使用该令牌的请求将立即开始返回 `401` 错误。普通用户只能删除自己的令牌。
+永久删除 API 令牌，使用该令牌的请求会立即失败。普通用户只能删除自己的令牌。
 
 **路径参数：**
 
@@ -698,7 +661,7 @@ print(f"New token: {result['data']['token']}")
 
 ## 模板管理
 
-模板允许你定义可复用的消息内容，使用 `{{variable}}` 占位符。它们在入队时由[发送 API](./send#模板用法) 解析。
+模板允许你定义可复用的消息内容，使用 `{{variable}}` 占位符。它们在入队时由[发送 API](./send#模板使用) 解析。
 
 ### 获取模板列表
 
@@ -896,7 +859,7 @@ print(f"Created template ID: {response.json()['data']['id']}")
 
 <span className="method-badge method-get">GET</span> `/api/admin/messages`
 
-获取分页消息列表。参数和响应格式与[获取消息列表](./messages#获取消息列表)相同。
+获取分页消息列表。参数和响应格式与[获取消息列表](./messages#查询消息列表)相同。
 
 **查询参数：**
 
@@ -913,7 +876,7 @@ print(f"Created template ID: {response.json()['data']['id']}")
 
 <span className="method-badge method-get">GET</span> `/api/admin/messages/:id`
 
-根据 ID 获取单条消息。响应格式与[获取单条消息](./messages#获取单条消息)相同。
+根据 ID 获取单条消息。响应格式与[获取单条消息](./messages#查询单条消息)相同。
 
 ---
 

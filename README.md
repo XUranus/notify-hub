@@ -77,7 +77,7 @@ See [deploy/README.md](deploy/README.md) for detailed documentation.
 ```bash
 # Build the Rust server + CLI
 cd crates
-cargo build --release
+cargo build --release --workspace
 
 # Start the server
 ./target/release/notifyhub-server
@@ -117,7 +117,7 @@ After starting the server, open `http://localhost:9527` (or `http://localhost:43
 ```bash
 # Send an email
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "email",
@@ -128,7 +128,7 @@ curl -X POST http://localhost:9527/api/v1/send \
 
 # Send a push notification with extended fields
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "push",
@@ -143,7 +143,7 @@ curl -X POST http://localhost:9527/api/v1/send \
 
 # Send using template
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "email",
@@ -160,20 +160,20 @@ curl -X POST http://localhost:9527/api/v1/send \
 
 ```bash
 # Configure
-notify-hub config set server http://localhost:9527
-notify-hub config set token nh_your_token_here
+notifyhub-cli config set server http://localhost:9527
+notifyhub-cli config set token nfkey_your_token_here
 
 # Send
-notify-hub send --channel email --to user@example.com --body "Hello!"
+notifyhub-cli send --channel email --to user@example.com --body "Hello!"
 
 # Send with extended fields
-notify-hub send --channel push --to device-uuid \
+notifyhub-cli send --channel push --to device-uuid \
   --subject "Alert" --body "CPU at 95%" \
-  --tags alert,cpu --priority 90 \
+  --tags alert cpu --priority 90 \
   --url "https://monitor.example.com" --format markdown
 
 # Check status
-notify-hub status 1
+notifyhub-cli status 1
 ```
 
 ### Topics
@@ -183,11 +183,11 @@ Topics categorize messages. Preset topics (claudecode, codex, openclaw, opencode
 ```bash
 # List topics
 curl http://localhost:9527/api/v1/topic \
-  -H "Authorization: Bearer nh_your_token_here"
+  -H "Authorization: Bearer nfkey_your_token_here"
 
 # Create a topic (fork from preset)
 curl -X POST http://localhost:9527/api/v1/topic \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "my-alerts",
@@ -198,7 +198,7 @@ curl -X POST http://localhost:9527/api/v1/topic \
 
 # Send to a topic
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "push",
@@ -287,7 +287,7 @@ Authorization: Bearer <jwt_token>
 
 **API Token** — Used by external integrations:
 ```
-Authorization: Bearer nh_<token>
+Authorization: Bearer nfkey_<token>
 ```
 
 ### Key Endpoints
@@ -355,7 +355,7 @@ FCM_SERVICE_ACCOUNT_PATH=./firebase-service-account.json
 ## What's New in v0.2.0
 
 ### 🔐 DualAuth — API Key + JWT
-All `/api/v1/*` endpoints now accept both JWT and API Key (`nh_...` prefix) in the `Authorization: Bearer` header. External integrations can use long-lived API keys without JWT refresh.
+All `/api/v1/*` endpoints now accept both JWT and API Key (`nfkey_...` prefix) in the `Authorization: Bearer` header. External integrations can use long-lived API keys without JWT refresh.
 
 ### 📎 Attachments & Image Preview
 - File upload/download support with quota management

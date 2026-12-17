@@ -85,8 +85,8 @@ cargo run
 # Run with hot-reload
 cargo watch -x run
 
-# Build release binary
-cargo build --release
+# Build release binaries (server + CLI)
+cargo build --release --workspace
 
 # Run tests
 cargo test
@@ -95,7 +95,7 @@ cargo test
 cargo check
 
 # Run the CLI
-cargo run --bin notifyhub -- --help
+cargo run --bin notifyhub-cli -- --help
 ```
 
 ### Web frontend
@@ -254,7 +254,7 @@ mod myresource;
 | Rust constants | SCREAMING_SNAKE_CASE | `RETRY_DELAYS`, `WORKER_BATCH_SIZE` |
 | JSON fields | camelCase | `clientUuid`, `createdAt` |
 | Database tables | snake_case | `push_clients`, `api_tokens` |
-| API paths | kebab-case | `/api/v1/push/register` |
+| API paths | kebab-case / lowercase | `/api/user/push/register` |
 
 ### Error handling
 

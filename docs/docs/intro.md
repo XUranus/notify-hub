@@ -13,7 +13,7 @@ sidebar_position: 1
 - **File attachments** -- Upload files via the API, attach them to messages. Clients can preview and download images, PDFs, and other files.
 - **Template engine** -- Define message templates with `{{variable}}` syntax and default values. Reuse templates across channels.
 - **Reliable queue** -- SQLite-backed message queue with atomic claiming, exponential backoff retry (1s, 5s, 30s, 5min, 30min), and dead letter support.
-- **Secure by default** -- AES-256-GCM encryption for channel credentials, argon2/bcrypt password hashing, JWT authentication, and per-key rate limiting.
+- **Secure by default** -- sensitive channel fields masked in API responses, argon2/bcrypt password hashing, database-backed JWT revocation, and scoped per-key rate limiting with optional IP allowlists.
 - **Multi-user** -- Role-based access control with admin and user roles. Email-based login with JWT sessions.
 - **API key management** -- Create scoped keys with configurable rate limits and IP whitelists for the public API.
 - **Self-hosted** -- SQLite database with WAL mode. No external dependencies beyond your chosen channel providers.
@@ -64,7 +64,7 @@ All modes authenticate via JWT (in `Authorization` header or `?token=` query par
 | **Desktop** | Tauri + Rust | Native desktop app with system tray |
 | **Android** | Kotlin + Jetpack Compose | Material Design 3 mobile app |
 | **Auth** | JWT + argon2/bcrypt | Token-based auth with secure password storage |
-| **Encryption** | AES-256-GCM | Credential encryption at rest |
+| **Credential handling** | Masked API responses | Sensitive channel fields returned as `prefix****`; protect the SQLite data directory |
 | **Email** | lettre | Async SMTP transport for email delivery |
 | **SMS** | Twilio / Aliyun / Tencent APIs | Multi-provider SMS delivery |
 | **Logging** | tracing | Structured JSON logging with env-filter |

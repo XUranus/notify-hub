@@ -128,9 +128,9 @@ sequenceDiagram
     alt SSE/WS connected
         PushState-->>Client: Real-time via broadcast
     else Poll mode
-        Client->>API: GET /api/user/push/poll
+        Client->>API: GET /api/user/push/poll?limit=200
         API->>DB: SELECT undelivered push_messages
-        API-->>Client: Messages array (auto-ACK)
+        API-->>Client: Messages array (still delivered=0)
     end
 
     Client->>API: POST /api/user/push/ack
@@ -143,7 +143,7 @@ sequenceDiagram
 |------|----------|------|-----------|-------|
 | **SSE** | `GET /api/user/push/stream?uuid=&token=` | Query param or header | Yes | Unidirectional, 30s keep-alive |
 | **WebSocket** | `GET /api/user/push/ws?uuid=&token=` | Query param | Yes | Bidirectional, ping/pong keepalive |
-| **Poll** | `GET /api/user/push/poll?uuid=` | Header | No (5s interval) | Auto-ACK, compatible fallback |
+| **Poll** | `GET /api/user/push/poll?uuid=&limit=` | Header | No (5s interval) | Explicit ACK required; compatible fallback |
 
 JWT is validated at connection time. SSE/WS connections flush all undelivered messages on establishment before entering the real-time stream. On disconnect, clients reconnect with exponential backoff (5s → 120s).
 
@@ -208,6 +208,7 @@ erDiagram
         text username
         text password "argon2/bcrypt hash"
         text role "admin | user"
+        integer password_changed_at "revokes older JWTs"
         timestamp created_at
     }
 
@@ -229,7 +230,7 @@ erDiagram
         integer id PK
         text type "email | sms"
         text name
-        text config "AES-256-GCM encrypted JSON"
+        text config "JSON configuration (secrets in DB)"
         boolean enabled
         boolean is_default
         timestamp created_at
@@ -261,7 +262,7 @@ erDiagram
         integer max_retries
         timestamp next_retry_at
         text error_message
-        text idempotency_key UK
+        text idempotency_key "unique per (user_id, key)"
         timestamp scheduled_at
         timestamp sent_at
         timestamp created_at
@@ -288,6 +289,7 @@ erDiagram
         text os "android|windows|macos|linux"
         text arch "x86_64|aarch64"
         text desktop "GNOME|KDE|Windows|macOS"
+        text device_type "phone|tablet|desktop"
         text app_version
         text fcm_token "Firebase Cloud Messaging token"
         text connection_mode "sse|ws|poll"
@@ -320,15 +322,15 @@ erDiagram
 
 **api_tokens** -- API tokens for the public send API. Each token has a set of scopes (channel types it can send to), a rate limit (requests per minute), and an optional IP whitelist. Tokens are prefixed with `nfkey_`.
 
-**channels** -- Channel configurations (SMTP servers, SMS provider credentials). The `config` field stores JSON encrypted with AES-256-GCM. Each channel has a `type` (email, sms) and can be marked as the default for its type.
+**channels** -- Channel configurations (SMTP servers, SMS provider credentials). The `config` field stores JSON in SQLite; sensitive values are masked (`prefix****`) in admin API responses. Protect the database file and backups accordingly. Each channel has a `type` (email, sms) and can be marked as the default for its type.
 
 **templates** -- Reusable message templates. The `body` field supports `{{variable}}` syntax with optional default values (`{{name | default:"Guest"}}`). Templates are scoped to a channel type.
 
-**messages** -- The message queue table. Messages are inserted with `status = 'queued'`, claimed atomically by the worker, and progress through the lifecycle states. Each message can carry extended metadata: `tags` (JSON array of labels), `priority` (0--99, higher = processed first), `url` (an associated link), `attachment` (JSON object with file name and URL or base64 data), and `format` (body rendering hint: text, markdown, html, json).
+**messages** -- The message queue table. Messages are inserted with `status = 'queued'`, claimed atomically by the worker, and progress through the lifecycle states. Each message can carry extended metadata: `tags` (JSON array of labels), `priority` (0--99, higher = processed first), `url` (an associated link), `attachment` (JSON object with file name and URL or base64 data), `format` (body rendering hint: text, markdown, html, json), and `level` (`info`, `warning`, `error`, `critical`, `debug`). `idempotency_key` is unique per user via a partial unique index on `(user_id, idempotency_key)` where the key is not null.
 
 **push_clients** -- Registered push notification clients. Each client has a UUID, display name, OS info, and belongs to a user. The `fcm_token` field stores the Firebase Cloud Messaging token for Android devices. The `connection_mode` tracks the client's preferred transport (sse, ws, poll).
 
-**push_messages** -- Queued push notifications. Created by the queue worker when a message targets the push channel. The `source_message_id` links back to the original message. `delivered` is set to `true` when the client acknowledges receipt via `POST /api/v1/push/ack` or when the poll endpoint returns the message.
+**push_messages** -- Queued push notifications. Created by the queue worker when a message targets the push channel. The `source_message_id` links back to the original message. `delivered` is set to `true` only when the client acknowledges receipt via `POST /api/user/push/ack`; poll responses leave rows undelivered until ACK.
 
 ## Directory Structure
 
@@ -370,7 +372,7 @@ notifyhub/
 │   ├── src/
 │   │   ├── api.rs             # API client (reqwest)
 │   │   ├── config.rs          # Config file management
-│   │   ├── messages.rs        # Local message store (JSON file)
+│   │   ├── messages.rs        # Local message store (SQLite messages.db)
 │   │   ├── notify.rs          # Desktop notification bridge
 │   │   ├── poll.rs            # Long-polling connection mode
 │   │   ├── sse.rs             # SSE connection mode
@@ -412,13 +414,13 @@ The server is built with Axum, a high-performance async HTTP framework for Rust.
 
 ### Push State with Broadcast Channels
 
-Real-time push delivery uses `tokio::sync::broadcast` channels. Each client UUID has a dedicated broadcast channel. When the queue worker creates a push message, it broadcasts to the target client's channel. SSE and WebSocket handlers subscribe to the channel and forward messages to connected clients.
+Real-time push delivery uses `tokio::sync::broadcast` channels keyed by client UUID, plus a per-user wildcard channel (`user:{user_id}`) for empty-UUID subscribers. When the queue worker creates a push message, it broadcasts to the target client's channel (and the user's wildcard channel). SSE and WebSocket handlers subscribe before draining the durable backlog, then forward live messages and filter duplicates with a per-connection seen set. If the broadcast channel lags behind, the stream handler resyncs the missing rows from `push_messages` instead of silently dropping them.
 
 This design decouples message production from delivery -- the worker doesn't need to know which clients are connected or how they're connected.
 
-### Encrypted Channel Credentials
+### Channel Credential Masking and Storage
 
-Channel configurations (SMTP passwords, API keys) are encrypted at the application level using AES-256-GCM before being written to the database. The encryption key is derived from the `JWT_SECRET` environment variable. This means that even if the SQLite file is compromised, the credentials remain protected.
+Channel configurations (SMTP passwords, API keys) are stored as JSON in the SQLite database. The admin API masks sensitive fields (`prefix****`/`****`) when listing or reading channels so credentials aren't exposed to admin UI sessions, but the database file itself is not encrypted by the application. Protect the data directory with filesystem permissions, encrypted disks, and secure backups.
 
 ### In-Memory Rate Limiting
 

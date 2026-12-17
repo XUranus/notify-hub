@@ -9,7 +9,7 @@ sidebar_label: '架构'
 
 ## 整体架构
 
-NotifyHub 是一个包含四个协同工作包（package）的 monorepo：
+NotifyHub 是一个包含多个 Rust crate、React 管理端、桌面端、Android 端和文档站点的 monorepo：
 
 ```mermaid
 flowchart TB
@@ -19,7 +19,7 @@ flowchart TB
         Ext[External Applications]
     end
 
-    subgraph Server ["API Server (Hono)"]
+    subgraph Server ["API Server (Axum)"]
         API[REST API Routes]
         Auth[Auth Middleware]
         Queue[Message Queue]
@@ -57,7 +57,7 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     participant Client
-    participant API as Hono API
+    participant API as Axum API
     participant Auth as Auth Middleware
     participant Queue as Queue Manager
     participant DB as SQLite
@@ -137,7 +137,7 @@ stateDiagram-v2
 
 ## 数据库模型
 
-NotifyHub 使用 SQLite 配合 Drizzle ORM。数据库以 WAL（Write-Ahead Logging，预写日志）模式运行，以获得更好的并发读取性能。
+NotifyHub 使用 SQLite 配合 Rust sqlx。数据库以 WAL（Write-Ahead Logging，预写日志）模式运行，以获得更好的并发读取性能。
 
 ### 实体关系图
 
@@ -147,8 +147,9 @@ erDiagram
         integer id PK
         text email UK
         text username
-        text password "bcrypt hash"
+        text password "argon2/bcrypt hash"
         text role "admin | user"
+        integer password_changed_at "revokes older JWTs"
         timestamp created_at
     }
 
@@ -156,7 +157,7 @@ erDiagram
         integer id PK
         integer user_id FK
         text name
-        text token UK "nh_ prefixed"
+        text token UK "nfkey_ prefixed"
         text scopes "JSON array"
         integer rate_limit "requests/min"
         text ip_whitelist "JSON array or null"
@@ -169,7 +170,7 @@ erDiagram
         integer id PK
         text type "email | sms"
         text name
-        text config "AES-256-GCM encrypted JSON"
+        text config "JSON configuration (secrets in DB)"
         boolean enabled
         boolean is_default
         timestamp created_at
@@ -201,7 +202,7 @@ erDiagram
         integer max_retries
         timestamp next_retry_at
         text error_message
-        text idempotency_key UK
+        text idempotency_key "unique per (user_id, key)"
         timestamp scheduled_at
         timestamp sent_at
         timestamp created_at
@@ -220,11 +221,11 @@ erDiagram
 
 ### 表说明
 
-**users** -- 存储管理员和普通用户账户。密码使用 bcrypt（cost factor 为 10）进行哈希。`role` 字段控制访问权限：`admin` 用户可以管理渠道、令牌和模板；`user` 用户具有有限的访问权限。
+**users** -- 存储管理员和普通用户账户。密码使用 argon2/bcrypt 哈希；`password_changed_at` 用于拒绝改密前签发的旧 JWT。`role` 字段控制访问权限：`admin` 可管理渠道、令牌、模板和用户；`user` 只能访问自己的资源。
 
-**api_tokens** -- 用于公共发送 API 的 API 令牌。每个令牌拥有一组作用域（可发送的渠道类型）、速率限制（每分钟请求数）以及可选的 IP 白名单。令牌以 `nh_` 为前缀。
+**api_tokens** -- 用于公共发送 API 的 API 令牌。每个令牌拥有一组作用域（可发送的渠道类型）、速率限制（每分钟请求数）以及可选的 IP 白名单。令牌以 `nfkey_` 为前缀。
 
-**channels** -- 渠道配置（SMTP 服务器、短信服务提供商凭证）。`config` 字段存储使用 AES-256-GCM 加密的 JSON。每个渠道有一个 `type`（email、sms），并可标记为其类型的默认渠道。
+**channels** -- 渠道配置（SMTP 服务器、短信服务提供商凭证）。`config` 字段以 JSON 形式存储在 SQLite 中；管理 API 响应会将敏感字段掩码为 `prefix****`。请通过文件系统权限、磁盘加密和备份保护数据库文件。每个渠道有一个 `type`（email、sms），并可标记为其类型的默认渠道。
 
 **templates** -- 可复用的消息模板。`body` 字段支持 `{{variable}}` 语法，并可设置默认值（`{{name | default:"Guest"}}`）。模板按渠道类型进行作用域划分。
 
@@ -234,51 +235,15 @@ erDiagram
 
 ```
 notifyhub/
-├── /
-│   ├── shared/                # Shared types, constants, and Zod schemas
-│   │   └── src/
-│   │       ├── constants.ts   # Channel types, retry delays, config defaults
-│   │       ├── schemas.ts     # Zod validation schemas
-│   │       ├── types.ts       # TypeScript interfaces
-│   │       └── index.ts       # Public exports
-│   │
-│   ├── server/                # API server (Hono + SQLite + Drizzle)
-│   │   └── src/
-│   │       ├── api/           # Route handlers
-│   │       │   ├── admin/     # Admin-only routes (auth, channels, tokens, etc.)
-│   │       │   ├── messages.ts # Public message query API
-│   │       │   └── send.ts    # Public send API
-│   │       ├── auth/          # JWT auth, API token auth, rate limiting
-│   │       ├── channel/       # Channel adapter registry
-│   │       │   ├── email/     # SMTP adapter (nodemailer)
-│   │       │   └── sms/       # Twilio, Aliyun, Tencent adapters
-│   │       ├── db/            # Drizzle schema, migrations, DB connection
-│   │       ├── queue/         # Message queue manager and background worker
-│   │       ├── template/      # Template rendering engine
-│   │       ├── app.ts         # Hono app factory and bootstrap
-│   │       ├── config.ts      # Environment config loader
-│   │       ├── crypto.ts      # AES-256-GCM encrypt/decrypt
-│   │       └── index.ts       # Server entry point
-│   │
-│   ├── web/                   # Admin dashboard (React + Vite + Tailwind)
-│   │   └── src/
-│   │       ├── components/    # Reusable UI components (shadcn/ui)
-│   │       ├── layouts/       # Page layouts
-│   │       ├── lib/           # API client, utilities, i18n
-│   │       └── pages/         # Dashboard, Channels, Tokens, Messages, etc.
-│   │
-│   └── cli/                   # CLI tool (Commander.js)
-│       └── src/
-│           ├── commands/      # send, serve, config, status commands
-│           └── lib/           # CLI config and API client
-│
-├── deploy/
-│   ├── Dockerfile             # Multi-stage production build
-│   └── docker-compose.yml     # Docker Compose configuration
-│
-├── .env.example               # Environment variable template
-├── pnpm-workspace.yaml        # pnpm monorepo configuration
-└── package.json               # Root package.json with shared scripts
+├── crates/
+│   ├── common/                # 共享类型、常量、Schema、错误类型
+│   ├── server/                # Axum API 服务端、SQLite/sqlx、Worker、渠道适配器
+│   └── cli/                   # Rust CLI（send / status / listen / config）
+├── web/                       # React 18 + Vite 管理后台
+├── desktop/                   # Tauri 2 桌面端（Rust 后端 + React 19 UI）
+├── android/                   # Kotlin + Jetpack Compose + FCM 客户端
+├── docs/                      # Docusaurus 文档站（en / zh-Hans）
+└── deploy/                    # Dockerfile、docker-compose、nginx 配置
 ```
 
 ## 核心设计决策
@@ -309,9 +274,9 @@ RETURNING *
 
 `WHERE` 子句中对 `status` 的双重检查用于防止子查询与更新之间的竞态条件。
 
-### 加密渠道凭证
+### 渠道凭证存储与掩码
 
-渠道配置（SMTP 密码、API 密钥）在应用层使用 AES-256-GCM 加密后写入数据库。加密密钥通过 `scryptSync` 从 `ENCRYPTION_KEY` 环境变量派生。这意味着即使 SQLite 文件泄露，凭证仍然受到保护。
+渠道配置（SMTP 密码、API 密钥）以 JSON 形式存储在 SQLite 数据库中。应用不会加密该配置数据块；管理 API 在列表/详情响应中将敏感字段（键名包含 `password`、`secret`、`key`、`token`）掩码为四字符前缀加 `****`（短值为 `****`）。请使用严格的文件权限、全盘加密和安全备份保护数据目录。
 
 ### 内存速率限制
 

@@ -85,7 +85,7 @@ Create a new user account.
 
 <span className="method-badge method-post">POST</span> `/api/auth/change-password`
 
-Change the password of the currently authenticated user. Requires JWT authentication.
+Change the password of the currently authenticated user. Requires JWT authentication. After a successful change, previously issued JWTs for this user are rejected based on `password_changed_at`.
 
 **Request Body:**
 
@@ -110,8 +110,12 @@ Retrieve a paginated list of your messages.
 | ---------- | -------- | ------- | ------------------------------------------------- |
 | `page`     | `number` | `1`     | Page number (1-based).                            |
 | `pageSize` | `number` | `50`    | Items per page (max 500).                         |
-| `status`   | `string` | --      | Filter by status: `queued`, `sent`, `failed`, `dead`. |
+| `status`   | `string` | --      | Filter by status: `queued`, `sending`, `sent`, `delivered`, `failed`, `dead`. |
 | `topic`    | `string` | --      | Filter by topic ID.                               |
+| `channel`  | `string` | --      | Filter by channel type: `email`, `sms`, `push`.   |
+| `search`   | `string` | --      | Case-insensitive search over ID, subject, body, and recipient. |
+| `from`     | `number` | --      | Inclusive lower bound on `createdAt` (Unix seconds). |
+| `to`       | `number` | --      | Exclusive upper bound on `createdAt` (Unix seconds). |
 
 **Response -- 200 OK:**
 
@@ -141,7 +145,20 @@ Retrieve a paginated list of your messages.
 
 <span className="method-badge method-get">GET</span> `/api/user/messages/{id}`
 
-Retrieve a single message by ID.
+Retrieve a single message by ID. Non-admin users can only retrieve their own messages.
+
+### Export Messages
+
+<span className="method-badge method-get">GET</span> `/api/user/messages/export`
+
+Export the authenticated user's messages (up to 10,000 rows) using the same filters as List Messages: `status`, `topic`, `channel`, `search`, `from`, and `to`.
+
+### Delete All Messages
+
+<span className="method-badge method-delete">DELETE</span> `/api/user/messages/all`
+
+Delete all messages and push-message rows belonging to the authenticated user. Returns counts:
+`{ "deleted_messages": N, "deleted_push_messages": M }`.
 
 ---
 
@@ -153,7 +170,7 @@ API tokens are used by applications to authenticate with the [Send API](./send).
 
 <span className="method-badge method-get">GET</span> `/api/user/tokens`
 
-Retrieve your API tokens. Admin users see all tokens; regular users see only their own.
+Retrieve your API tokens. Admin users see all tokens; regular users see only their own. Token values are returned to the authenticated owner/admin, so treat them as secrets.
 
 **Response -- 200 OK:**
 
@@ -164,9 +181,10 @@ Retrieve your API tokens. Admin users see all tokens; regular users see only the
     {
       "id": 1,
       "name": "Production App",
-      "token": "nh_aBcDe***",
+      "token": "nfkey_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345",
       "scopes": ["email", "sms"],
       "rateLimit": 100,
+      "ipWhitelist": null,
       "enabled": true,
       "lastUsedAt": 1719849600000,
       "createdAt": 1719800000000
@@ -179,7 +197,7 @@ Retrieve your API tokens. Admin users see all tokens; regular users see only the
 
 <span className="method-badge method-post">POST</span> `/api/user/tokens`
 
-Create a new API key. The full key value is returned **only on creation**.
+Create a new API key (maximum 5 keys per user).
 
 **Request Body:**
 
@@ -187,8 +205,9 @@ Create a new API key. The full key value is returned **only on creation**.
 | ------------- | ---------- | -------- | ------------------------------------------------------------- |
 | `name`        | `string`   | Yes      | Human-readable name (1-100 characters).                       |
 | `scopes`      | `string[]` | No       | Array of channel types. Default: `["email", "sms", "push"]`. |
-| `rateLimit`   | `number`   | No       | Max requests per minute. Default: `100`. Range: 1-10,000.    |
-| `ipWhitelist` | `string[]` | No       | Array of allowed IP addresses. Empty means no restriction.    |
+| `rateLimit`   | `number`   | No       | Max requests per minute. Default: `100`. Range: 1-2^32-1.   |
+| `ipWhitelist` | `string[]` | No       | Array of allowed IP addresses/CIDR ranges. Empty or null means no restriction. |
+| `expiresIn`   | `string`   | No       | `1d`, `7d`, `30d`, `365d`, or `never`. Default: `never`.     |
 
 ### Generate Client Token
 
@@ -218,7 +237,7 @@ Permanently delete an API token.
 
 <span className="method-badge method-post">POST</span> `/api/user/tokens/{id}/rotate`
 
-Generate a new token value for an existing token. The old value is immediately invalidated.
+Generate a new token value for an existing token. The old value is invalidated immediately; the key's metadata and expiry are retained.
 
 ---
 

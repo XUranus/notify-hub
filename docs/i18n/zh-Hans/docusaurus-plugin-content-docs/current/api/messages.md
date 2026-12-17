@@ -52,7 +52,7 @@ stateDiagram-v2
 | `sent` | 已成功发送（如 SMTP 服务器已接受）。 |
 | `delivered` | 服务商确认送达（非所有服务商支持）。 |
 | `failed` | 投递失败。如有剩余重试次数，将自动重试。 |
-| `dead` | 重试次数耗尽（默认 5 次）。需[手动重试](./admin#retry-a-message)。 |
+| `dead` | 重试次数耗尽（默认 5 次）。需[手动重试](./admin#重试消息)。 |
 
 ---
 
@@ -155,11 +155,11 @@ stateDiagram-v2
 ```bash
 # 查询第一页
 curl "http://localhost:9527/api/v1/messages" \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 # 按状态过滤
 curl "http://localhost:9527/api/v1/messages?status=failed&page=1&pageSize=20" \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
 </TabItem>
@@ -176,7 +176,7 @@ const response = await fetch(
   `http://localhost:9527/api/v1/messages?${params}`,
   {
     headers: {
-      Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     },
   }
 );
@@ -196,7 +196,7 @@ import requests
 
 response = requests.get(
     "http://localhost:9527/api/v1/messages",
-    headers={"Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+    headers={"Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
     params={"page": 1, "pageSize": 20, "status": "failed"},
 )
 
@@ -226,7 +226,7 @@ func main() {
 	params.Set("status", "failed")
 
 	req, _ := http.NewRequest("GET", "http://localhost:9527/api/v1/messages?"+params.Encode(), nil)
-	req.Header.Set("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+	req.Header.Set("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 
 	resp, _ := http.DefaultClient.Do(req)
 	defer resp.Body.Close()
@@ -249,7 +249,7 @@ $ch = curl_init('http://localhost:9527/api/v1/messages?' . http_build_query([
     'status' => 'failed',
 ]));
 curl_setopt_array($ch, [
-    CURLOPT_HTTPHEADER => ['Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'],
+    CURLOPT_HTTPHEADER => ['Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'],
     CURLOPT_RETURNTRANSFER => true,
 ]);
 
@@ -282,7 +282,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new();
     let resp = client
         .get("http://localhost:9527/api/v1/messages")
-        .header("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        .header("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         .query(&[("page", "1"), ("pageSize", "20"), ("status", "failed")])
         .send()
         .await?;
@@ -334,7 +334,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 curl "http://localhost:9527/api/v1/messages/550e8400-e29b-41d4-a716-446655440000" \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
 </TabItem>
@@ -346,7 +346,7 @@ const response = await fetch(
   `http://localhost:9527/api/v1/messages/${messageId}`,
   {
     headers: {
-      Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     },
   }
 );
@@ -368,7 +368,7 @@ import requests
 message_id = "550e8400-e29b-41d4-a716-446655440000"
 response = requests.get(
     f"http://localhost:9527/api/v1/messages/{message_id}",
-    headers={"Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+    headers={"Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
 )
 
 result = response.json()
@@ -394,7 +394,7 @@ import (
 func main() {
 	id := "550e8400-e29b-41d4-a716-446655440000"
 	req, _ := http.NewRequest("GET", "http://localhost:9527/api/v1/messages/"+id, nil)
-	req.Header.Set("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+	req.Header.Set("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 
 	resp, _ := http.DefaultClient.Do(req)
 	defer resp.Body.Close()
@@ -418,7 +418,7 @@ func main() {
 $id = "550e8400-e29b-41d4-a716-446655440000";
 $ch = curl_init("http://localhost:9527/api/v1/messages/{$id}");
 curl_setopt_array($ch, [
-    CURLOPT_HTTPHEADER => ['Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'],
+    CURLOPT_HTTPHEADER => ['Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'],
     CURLOPT_RETURNTRANSFER => true,
 ]);
 
@@ -444,7 +444,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = "550e8400-e29b-41d4-a716-446655440000";
     let resp = client
         .get(format!("http://localhost:9527/api/v1/messages/{}", id))
-        .header("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        .header("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         .send()
         .await?;
 
@@ -490,7 +490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 4 | 5 分钟 |
 | 5 | 30 分钟 |
 
-5 次重试后消息变为 `dead` 状态。使用 [Admin API](./admin#retry-a-message) 手动重试。
+5 次重试后消息变为 `dead` 状态。使用 [Admin API](./admin#重试消息) 手动重试。
 
 :::info
 `failed` 是瞬态状态 — Worker 会在 `nextRetryAt` 到达时自动重试。只有 `dead` 需要手动干预。

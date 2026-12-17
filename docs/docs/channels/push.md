@@ -45,7 +45,7 @@ sequenceDiagram
 
 `POST /api/v1/send` accepts the message payload and returns immediately:
 
-1. **Auth**: DualAuth — JWT or API key (`nh_...` prefix).
+1. **Auth**: DualAuth — JWT or API key (`nfkey_...` prefix).
 2. **Idempotency**: If `idempotencyKey` is provided and already exists, returns the existing message.
 3. **Template resolution**: If `template` is set, renders `{{var}}` / `{{var | default:"value"}}` placeholders.
 4. **Channel resolution**: Looks up the default enabled channel of the requested type.
@@ -95,7 +95,7 @@ After consuming messages, clients ACK via `POST /api/user/push/ack`:
    - **No retention policy** (`messageExpiryDays = -1`): Deletes both `push_messages` and the source `messages` row.
    - **With retention**: Updates source `messages` status to `"delivered"`.
 
-Poll mode **auto-ACKs** on fetch (no explicit ACK needed). SSE/WS clients must ACK explicitly.
+All modes must ACK explicitly via `POST /api/user/push/ack`. The poll endpoint does **not** mark returned rows delivered; clients ACK after storing/processing the messages so a client crash before processing cannot lose them.
 
 ---
 
@@ -143,9 +143,9 @@ Authorization: Bearer {jwt}
 
 **How it works:**
 - Client calls this endpoint periodically (default every 5 seconds).
-- Server returns all `push_messages` where `delivered = 0`, up to `limit` (max 200).
-- Server **auto-ACKs** all returned messages (marks `delivered = 1`).
-- Returns empty array `[]` when no new messages.
+- Server returns `push_messages` where `delivered = 0` for the client/user, up to `limit` (default 50, max 200).
+- Returned rows remain `delivered = 0`; the client ACKs them via `POST /api/user/push/ack` after storing them.
+- Returns an empty array `[]` when no undelivered messages exist.
 
 **When to use Poll:**
 - Environments where persistent connections are unreliable (unstable networks, mobile battery constraints).
@@ -160,7 +160,7 @@ Authorization: Bearer {jwt}
 | Persistent connection | ✅ | ✅ | ❌ |
 | Battery friendly (mobile) | ⚠️ Moderate | ⚠️ Moderate | ✅ |
 | Works behind proxies | ✅ | ⚠️ May need WSS | ✅ |
-| Auto-ACK | ❌ | ❌ | ✅ |
+| Explicit ACK required | ✅ | ✅ | ✅ |
 | Reconnection complexity | Low | Low | None |
 | Server memory per client | ~KB (broadcast slot) | ~KB (broadcast slot) | None |
 
@@ -237,8 +237,8 @@ Since the same message may arrive via FCM **and** SSE/WS/Poll:
 To prevent notification storms during reconnect (when a backlog of undelivered messages flushes):
 
 1. Messages accumulate in `pendingMessages` queue.
-2. Each new message resets a **3-second debounce timer**.
-3. After 3 seconds of silence:
+2. Each new message resets a **3-second debounce timer**, bounded by a 10-second maximum wait so a continuous stream still flushes.
+3. After the debounce window:
    - **≤ 5 messages**: Individual notifications.
    - **> 5 messages**: Batch summary notification + last 3 individually.
 
@@ -246,12 +246,14 @@ To prevent notification storms during reconnect (when a backlog of undelivered m
 
 ## Desktop / Tauri
 
-Desktop supports SSE, WebSocket, and Poll with the same architecture as Android:
+Desktop supports SSE, WebSocket, and Poll with the same transport architecture as Android:
 
 - **Mode selection**: Explicit via UI. Stored in `config.toml`.
 - **No automatic fallback**: Each mode retries itself with exponential backoff (5s to 120s).
 - **JWT refresh**: On 401, calls `try_refresh_jwt()` which re-logins with stored credentials and re-registers.
-- **Notification debouncing**: Same 3-second silence window as Android.
+- **Startup/backlog catch-up**: Each connection starts a catch-up window; notifications are held while the initial backlog drains. SSE/WS use the server's `hasMore` flag, and Poll drains pages (`limit=200`) until an empty page. When catch-up ends, **≤ 5** new messages notify individually; **> 5** produce one localized summary such as `收到N条新通知` / `N new notifications` with no individual popups. A 30-second inactivity watchdog prevents a stuck catch-up state.
+- **Localization**: Tray text, notification summaries, and connection-status notifications follow the configured/system locale (`en`, `zh`, `ja`, `ko`).
+- **UI**: Message view uses topic avatars, natural-height topic list, and a dynamically virtualized card view that only renders/measures visible cards.
 
 ### Image Auto-Download
 
@@ -310,7 +312,7 @@ ACK calls are retried up to **3 times** with 1-second delays. Failed ACKs do not
 
 ### Broadcast Lag
 
-The in-memory broadcast channel has a 64-slot buffer per client. If a client falls behind (e.g., slow network), `Lagged` errors are silently skipped. The lost messages are still in `push_messages` and will be delivered on the next connection flush or poll.
+The in-memory broadcast channel has a 64-slot buffer per client. If a client falls behind (e.g., slow network), the server receives `Lagged` and immediately resyncs from `push_messages` starting after the last row sent on that connection. Already-sent rows are filtered by the per-connection seen set, and unacked rows remain durable in the database.
 
 ---
 
@@ -321,9 +323,10 @@ The in-memory broadcast channel has a 64-slot buffer per client. If a client fal
 `PushState` is a `HashMap<String, broadcast::Sender<Value>>` behind `Arc<RwLock<>>`:
 
 - Each client UUID gets a `broadcast::channel(64)` — 64 slots for burst handling.
-- `subscribe(uuid)`: Gets or creates the broadcast channel, returns a `Receiver`.
-- `notify(uuid, msg)`: Sends through the broadcast. If no subscribers exist, the message is silently dropped from broadcast (but persists in DB).
-- **Stale cleanup**: Runs every 300 seconds, removes channels with zero receivers.
+- An empty client UUID subscribes to a per-user wildcard channel (`user:{user_id}`) so user-wide clients receive notifications without cross-user aliasing.
+- `subscribe(user_id, uuid)`: Gets or creates the channel and returns a `Receiver` before backlog paging starts, avoiding the backlog/live race.
+- `notify(user_id, uuid, msg)`: Sends to the client's channel and to that user's wildcard channel when present. If no subscribers exist, the message is dropped from broadcast but remains durable in `push_messages`.
+- **Stale cleanup**: Runs periodically and removes channels with zero receivers.
 
 ### Database Tables
 
@@ -352,6 +355,7 @@ The in-memory broadcast channel has a 64-slot buffer per client. If a client fal
 | `arch` | TEXT | CPU architecture |
 | `desktop` | TEXT | Platform (android/desktop/cli) |
 | `app_version` | TEXT | Client version |
+| `device_type` | TEXT | `phone`, `tablet`, `desktop`, or null |
 | `fcm_token` | TEXT | Firebase registration token |
 | `connection_mode` | TEXT | Last used mode (sse/ws/poll) |
 | `last_seen_at` | TEXT | Last activity timestamp |

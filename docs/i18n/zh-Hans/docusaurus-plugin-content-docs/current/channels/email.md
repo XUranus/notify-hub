@@ -4,7 +4,7 @@ sidebar_position: 2
 
 # 邮件渠道（SMTP）
 
-邮件渠道通过底层使用 [nodemailer](https://nodemailer.com/) 经由 SMTP 投递通知。它支持 TLS/SSL 加密、认证，并兼容任何符合标准的 SMTP 服务器。
+邮件渠道通过 Rust `lettre` crate 经由 SMTP 投递通知。它支持 TLS/SSL 加密、认证，并兼容任何符合标准的 SMTP 服务器。
 
 ## 配置指南
 

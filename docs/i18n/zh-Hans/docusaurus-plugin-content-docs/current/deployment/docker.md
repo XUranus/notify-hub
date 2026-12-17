@@ -6,179 +6,76 @@ description: 使用 Docker 和 Docker Compose 部署 NotifyHub。
 
 # Docker 部署
 
-运行 NotifyHub 最快的方式是使用 Docker。只需一条 `docker compose up` 命令即可启动完整的服务栈。
+推荐使用 Docker Compose 部署 NotifyHub。`deploy/docker-compose.yml` 启动 nginx 反向代理和内部 Rust 后端服务。
 
 ## 快速开始
 
 ```bash
-# Clone the repository
 git clone https://github.com/notifyhub/notifyhub.git
-cd notifyhub
+cd notifyhub/deploy
 
-# Create your environment file
-cp .env.example .env
-# Edit .env with your settings (see Environment Variables below)
+cp .env.docker .env
+# 设置强 JWT_SECRET，并按需修改端口和数据路径
 
-# Start the stack
-docker compose -f deploy/docker-compose.yml up -d
-
-# Check it's running
-curl http://localhost:9527/health
+# 构建前端、后端镜像并启动
+./deploy.sh
 ```
 
-服务将在 `http://localhost:9527` 可用。使用 `.env` 中的管理员凭据登录。
+默认公网入口为 `http://localhost:${NGINX_PORT:-80}`。只有 nginx 暴露公网端口；它把 `/api/*`、`/uploads/*`、SSE 和 WebSocket 请求代理到内部 `notifyhub-server:9527`。
 
-## Dockerfile 说明
+## 部署结构
 
-Dockerfile 使用**多阶段构建**来保持生产镜像的小体积。
-
-```mermaid
-graph LR
-    subgraph "Stage 1: Frontend"
-        A[Node.js 20] --> B[Install deps]
-        B --> C[Vite build]
-        C --> D[Static files]
-    end
-    subgraph "Stage 2: Backend"
-        E[Node.js 20] --> F[Install deps]
-        F --> G[TypeScript build]
-        G --> H[Compiled JS]
-    end
-    subgraph "Stage 3: Production"
-        I[Node.js 20 slim] --> J[Copy backend]
-        I --> K[Copy frontend]
-        J --> L[Final image]
-        K --> L
-    end
-    D --> K
-    H --> J
-```
-
-| 阶段 | 功能 | 基础镜像 |
-|---|---|---|
-| `frontend` | 安装依赖，运行 `vite build` 生成静态资源 | `node:20-alpine` |
-| `backend` | 安装依赖，运行 `tsc` 编译 JS | `node:20-alpine` |
-| `production` | 将编译后的 JS 和静态文件复制到精简运行时 | `node:20-slim` |
-
-开发依赖（TypeScript、Vite 等）**不会**包含在最终镜像中。
-
-## docker-compose.yml
-
-```yaml
-services:
-  notifyhub:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    container_name: notifyhub
-    restart: unless-stopped
-    ports:
-      - "9527:9527"
-    env_file:
-      - ../.env
-    volumes:
-      - notifyhub-data:/app/data
-
-volumes:
-  notifyhub-data:
-    driver: local
-```
+- **nginx**：提供构建后的 React/Vite 管理端静态文件，并反向代理 API/SSE/WebSocket/上传文件请求。
+- **backend**：Rust `notifyhub-server`，在 `rust:1.88-bookworm` 阶段构建，运行于 `debian:bookworm-slim`；`/app/data` 挂载数据库、上传文件和可选 FCM 服务账号。
+- **健康检查**：`GET /api/health`（返回 `status` 与 `version`）。
 
 ## 环境变量
 
-在项目根目录创建 `.env` 文件：
+在 `deploy/.env` 中配置（基于 `deploy/.env.docker`）：
 
 ```bash
-# Server
-PORT=9527
-HOST=0.0.0.0
-
-# Database (path inside the container)
-DATABASE_URL=./data/notify-hub.db
-
-# Admin account (created on first run)
-ADMIN_EMAIL=admin@notifyhub.local
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=change-me-to-a-strong-password
-
-# Security (auto-generated if not set, but set for persistence)
-JWT_SECRET=your-random-64-char-string
-ENCRYPTION_KEY=your-random-32-char-string
-
-# CORS
-CORS_ORIGIN=*
+NGINX_PORT=80
+DB_PATH=/opt/notifyhub/data
+JWT_SECRET=replace-with-a-strong-random-secret
+FCM_SERVICE_ACCOUNT_PATH=/app/data/fcm-service-account.json
 ```
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
-| `PORT` | 否 | `9527` | 服务器监听端口 |
-| `HOST` | 否 | `0.0.0.0` | 绑定地址 |
-| `DATABASE_URL` | 否 | `./data/notify-hub.db` | SQLite 文件路径 |
-| `ADMIN_EMAIL` | 否 | `admin@notifyhub.local` | 初始管理员邮箱 |
-| `ADMIN_USERNAME` | 否 | `admin` | 初始管理员用户名 |
-| `ADMIN_PASSWORD` | 否 | `admin123` | 初始管理员密码 |
-| `JWT_SECRET` | 否 | 自动生成 | 用于签名 JWT 的密钥 |
-| `ENCRYPTION_KEY` | 否 | 自动生成 | 用于加密凭据的密钥 |
-| `CORS_ORIGIN` | 否 | `*` | 允许的 CORS 来源 |
+| `NGINX_PORT` | 否 | `80` | nginx 暴露的公网端口 |
+| `DB_PATH` | 否 | `/opt/notifyhub/data` | 宿主机数据目录，挂载到容器 `/app/data` |
+| `JWT_SECRET` | Compose 部署必填 | 无 | JWT 签名密钥；未设置时 Compose 拒绝启动 |
+| `FCM_SERVICE_ACCOUNT_PATH` | 否 | `/app/data/fcm-service-account.json` | 容器内 Firebase 服务账号 JSON 路径；不存在则禁用 FCM |
+| `RUST_LOG` | 否 | `info` | Rust 服务日志级别 |
+
+内部后端还支持 `PORT`、`HOST`、`DATA_DIR`、`DATABASE_URL`（默认 `${DATA_DIR}/notifyhub.db`）、`FCM_SERVICE_ACCOUNT_JSON` 和 `CORS_ORIGIN`。首次启动会自动创建管理员 `admin` / `admin123`，请立即修改密码。
 
 :::warning
-部署到生产环境前，请修改 `ADMIN_PASSWORD`、`JWT_SECRET` 和 `ENCRYPTION_KEY`。
+生产环境必须设置强 `JWT_SECRET`。若未设置，服务端会在每次启动时生成随机密钥，重启后所有 JWT 失效。
 :::
 
-## 卷挂载
+## 数据持久化与备份
 
-`notifyhub-data` 卷映射到容器内的 `/app/data` 目录，SQLite 数据库存放于此。
-
-```yaml
-volumes:
-  - notifyhub-data:/app/data
-```
-
-### 备份
+SQLite 数据库、上传文件和 FCM 凭据位于数据目录中（默认 `/app/data`，对应宿主机 `DB_PATH`）。
 
 ```bash
-# Copy the database out of the container
-docker cp notifyhub:/app/data/notify-hub.db ./backup-$(date +%Y%m%d).db
+# 从运行中的容器复制数据库备份
+docker cp notifyhub-server:/app/data/notifyhub.db ./backup-$(date +%Y%m%d).db
+
+# 或者备份宿主机数据目录（含 uploads）
+tar czf notifyhub-backup-$(date +%Y%m%d).tar.gz -C /opt/notifyhub/data .
 ```
 
-### 绑定挂载替代方案
+也可以使用宿主机 bind mount：
 
 ```yaml
 volumes:
   - ./data:/app/data
 ```
 
-## 反向代理 SSL/TLS
+## HTTPS 反向代理
 
-在生产环境中，建议在前端放置 nginx 来终止 TLS。
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name notifyhub.yourdomain.com;
-
-    ssl_certificate /etc/letsencrypt/live/notifyhub.yourdomain.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/notifyhub.yourdomain.com/privkey.pem;
-
-    add_header Strict-Transport-Security "max-age=63072000" always;
-
-    location / {
-        proxy_pass http://127.0.0.1:9527;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-```
-
-## 健康检查
-
-```http
-GET /health
-```
-
-返回 `200 OK`，响应体为 `{ "status": "ok" }`。
+生产环境建议在 nginx 配置 TLS 证书。注意对 SSE 关闭代理缓冲并延长读取超时；仓库 `deploy/nginx.conf` 已包含推荐配置。
 
 ## 更新
 
@@ -189,20 +86,13 @@ docker compose -f deploy/docker-compose.yml down
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-数据库存放在卷中，升级后数据会保留。
+升级前请备份数据库并确认 `JWT_SECRET` 保持不变，否则所有现有 JWT 会失效。
 
-:::tip
-升级前请先备份：
-```bash
-docker cp notifyhub:/app/data/notify-hub.db ./pre-upgrade-backup.db
-```
-:::
+## 故障排查
 
-## 故障排除
-
-| 问题 | 检查方法 |
+| 问题 | 检查项 |
 |---|---|
-| 容器立即退出 | `docker compose logs notifyhub` |
-| 无法连接 | `docker compose ps`，检查端口映射 |
-| 数据库被锁定 | 确保只有一个容器在运行 |
-| 缺少环境变量 | 检查 `.env` 文件是否存在且包含所有必需的值 |
+| 容器立即退出 | `docker compose logs notifyhub-server` |
+| 无法访问 | `docker compose ps`，确认端口映射和防火墙 |
+| 数据库被锁 | 确保只运行一个后端容器实例 |
+| 缺少环境变量 | 检查 `deploy/.env` 是否存在并设置了 `JWT_SECRET` |

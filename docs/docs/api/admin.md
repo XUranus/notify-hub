@@ -209,13 +209,13 @@ Change the password of the currently authenticated user. Requires JWT authentica
 
 ## Channel Management
 
-Channels are the delivery providers configured in your NotifyHub instance (e.g., an SMTP server for email, Twilio for SMS). Channel configuration is stored encrypted at rest.
+Channels are the delivery providers configured in your NotifyHub instance (e.g., an SMTP server for email, Twilio for SMS). Channel configuration is stored as JSON in SQLite; sensitive fields are masked in API responses.
 
 ### List Channels
 
 <span className="method-badge method-get">GET</span> `/api/admin/channels`
 
-Retrieve all configured channels. Sensitive fields (passwords, secrets, keys) are masked with `***`.
+Retrieve all configured channels. Sensitive fields (passwords, secrets, keys) are masked in API responses with a four-character prefix followed by `****` (or `****` for short values).
 
 **Query Parameters:**
 
@@ -238,7 +238,7 @@ Retrieve all configured channels. Sensitive fields (passwords, secrets, keys) ar
         "port": 587,
         "secure": true,
         "username": "noreply@example.com",
-        "password": "***",
+        "password": "pass****",
         "fromAddress": "noreply@example.com",
         "fromName": "NotifyHub"
       },
@@ -269,7 +269,7 @@ Retrieve all configured channels. Sensitive fields (passwords, secrets, keys) ar
 
 <span className="method-badge method-post">POST</span> `/api/admin/channels`
 
-Create a new channel. The `config` object is validated against the channel type's schema and stored encrypted.
+Create a new channel. The `config` object is validated against the channel type's schema and stored in the database.
 
 **Request Body:**
 
@@ -501,17 +501,17 @@ Each channel type requires a specific `config` object shape:
 
 ## Token Management
 
-API tokens are used by applications to authenticate with the [Send API](./send) and [Messages API](./messages). Each token has scopes, rate limits, and optional IP whitelisting.
+API tokens authenticate applications against the [Send API](./send) and [Messages API](./messages). Each token has channel scopes, a rate limit, optional IP whitelisting, and optional expiry.
 
 :::note
-Token management endpoints have moved to the [User API](./user#token-management) at `/api/user/tokens`.
+Token management endpoints live under the [User API](./user#token-management) at `/api/user/tokens`. Admin users see and manage all tokens; regular users see and manage only their own. Each user may have at most 5 tokens.
 :::
 
 ### List Tokens
 
 <span className="method-badge method-get">GET</span> `/api/user/tokens`
 
-Retrieve all API tokens. Admin users see all tokens; regular users see only their own. Token values are masked in the list view.
+Retrieve API tokens. Admin users see all tokens; regular users see only their own. Token values are returned to the authenticated owner/admin, so treat API responses as sensitive.
 
 **Response -- 200 OK:**
 
@@ -521,9 +521,8 @@ Retrieve all API tokens. Admin users see all tokens; regular users see only thei
   "data": [
     {
       "id": 1,
-      "userId": 1,
       "name": "Production App",
-      "token": "nh_aBcDe***",
+      "token": "nfkey_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345",
       "scopes": ["email", "sms"],
       "rateLimit": 100,
       "ipWhitelist": null,
@@ -539,9 +538,9 @@ Retrieve all API tokens. Admin users see all tokens; regular users see only thei
 
 ### Get Token
 
-<span className="method-badge method-get">GET</span> `/api/admin/tokens/:id`
+<span className="method-badge method-get">GET</span> `/api/user/tokens/:id`
 
-Retrieve a single token with its **full value**. Regular users can only view their own tokens.
+Retrieve a single token with its value, scopes, rate limit, whitelist, and status. Regular users can only view their own tokens.
 
 **Path Parameters:**
 
@@ -555,29 +554,31 @@ Retrieve a single token with its **full value**. Regular users can only view the
 
 <span className="method-badge method-post">POST</span> `/api/user/tokens`
 
-Create a new API key. The full key value is returned **only on creation** -- it cannot be retrieved later.
+Create a new API key. The full key value is returned in the response and is also available through authenticated owner/admin token endpoints.
 
 **Request Body:**
 
 | Field          | Type       | Required | Description                                                       |
 | -------------- | ---------- | -------- | ----------------------------------------------------------------- |
 | `name`         | `string`   | Yes      | Human-readable name (1--100 characters).                          |
-| `scopes`       | `string[]` | No       | Array of channel types. Default: `["email", "sms", "push"]`.     |
-| `rateLimit`    | `number`   | No       | Max requests per minute. Default: `100`. Range: 1--10,000.        |
-| `ipWhitelist`  | `string[]` | No       | Array of allowed IP addresses. `null` or empty means no restriction. |
+| `scopes`       | `string[]` | No       | Array of channel types. Default: `["email", "sms", "push"]`.      |
+| `rateLimit`    | `number`   | No       | Max requests per minute. Default: `100`. Range: 1--2^32-1.        |
+| `ipWhitelist`  | `string[]` | No       | Allowed IP addresses/CIDR ranges. `null` or empty means unrestricted. |
+| `expiresIn`    | `string`   | No       | `1d`, `7d`, `30d`, `365d`, or `never`. Default: `never`.           |
 
 <Tabs>
 <TabItem value="curl" label="curl">
 
 ```bash
-curl -X POST http://localhost:9527/api/admin/tokens \
+curl -X POST http://localhost:9527/api/user/tokens \
   -H "Authorization: Bearer <jwt>" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "CI Pipeline",
     "scopes": ["email"],
     "rateLimit": 50,
-    "ipWhitelist": ["10.0.0.1", "192.168.1.0/24"]
+    "ipWhitelist": ["10.0.0.1", "192.168.1.0/24"],
+    "expiresIn": "30d"
   }'
 ```
 
@@ -585,7 +586,7 @@ curl -X POST http://localhost:9527/api/admin/tokens \
 <TabItem value="javascript" label="JavaScript">
 
 ```javascript
-const response = await fetch("http://localhost:9527/api/admin/tokens", {
+const response = await fetch("http://localhost:9527/api/user/tokens", {
   method: "POST",
   headers: {
     Authorization: `Bearer ${jwt}`,
@@ -596,11 +597,11 @@ const response = await fetch("http://localhost:9527/api/admin/tokens", {
     scopes: ["email"],
     rateLimit: 50,
     ipWhitelist: ["10.0.0.1", "192.168.1.0/24"],
+    expiresIn: "30d",
   }),
 });
 
 const result = await response.json();
-// IMPORTANT: Save this token -- it cannot be retrieved again
 console.log("New token:", result.data.token);
 ```
 
@@ -611,25 +612,25 @@ console.log("New token:", result.data.token);
 import requests
 
 response = requests.post(
-    "http://localhost:9527/api/admin/tokens",
+    "http://localhost:9527/api/user/tokens",
     headers={"Authorization": f"Bearer {jwt}"},
     json={
         "name": "CI Pipeline",
         "scopes": ["email"],
         "rateLimit": 50,
         "ipWhitelist": ["10.0.0.1", "192.168.1.0/24"],
+        "expiresIn": "30d",
     },
 )
 
 result = response.json()
-# IMPORTANT: Save this token -- it cannot be retrieved again
 print(f"New token: {result['data']['token']}")
 ```
 
 </TabItem>
 </Tabs>
 
-**Response -- 201 Created:**
+**Response -- 200 OK:**
 
 ```json
 {
@@ -637,22 +638,23 @@ print(f"New token: {result['data']['token']}")
   "data": {
     "id": 5,
     "name": "CI Pipeline",
-    "token": "nh_xK9mNb2pQr4sTu6vWy8xAz0bCd1eFg3h",
+    "token": "nfkey_xK9mNb2pQr4sTu6vWy8xAz0bCd1eFg3h",
     "scopes": ["email"],
-    "rateLimit": 50
+    "rateLimit": 50,
+    "expiresAt": 1734739200
   }
 }
 ```
 
 :::warning
-Store the token value immediately after creation. For security reasons, the full token value is only shown once and **cannot** be retrieved later. The list endpoint only shows a masked prefix.
+Treat API keys as secrets. Token values are available to the owner/admin via authenticated API endpoints and the dashboard. Rotate or revoke a key immediately if it is exposed. At most 5 keys may exist per user.
 :::
 
 ---
 
 ### Update Token
 
-<span className="method-badge method-put">PUT</span> `/api/admin/tokens/:id`
+<span className="method-badge method-put">PUT</span> `/api/user/tokens/:id`
 
 Update token settings. All fields are optional. Regular users can only update their own tokens.
 
@@ -668,23 +670,29 @@ Update token settings. All fields are optional. Regular users can only update th
 | ------------- | ----------- | -------- | ------------------------------------------------ |
 | `name`        | `string`    | No       | New name.                                        |
 | `scopes`      | `string[]`  | No       | New scopes array.                                |
-| `rateLimit`   | `number`    | No       | New rate limit (1--10,000).                      |
-| `ipWhitelist` | `string[] \| null` | No | New IP whitelist. `null` removes the restriction. |
+| `rateLimit`   | `number`    | No       | New rate limit (per minute).                     |
+| `ipWhitelist` | `string[] \| null` | No | New IP/CIDR whitelist. Empty or null removes the restriction. |
 | `enabled`     | `boolean`   | No       | Enable or disable the token.                     |
 
-**Response -- 200 OK:**
+**Response -- 200 OK:** Returns the updated token object.
 
-```json
-{ "success": true }
-```
+---
+
+### Rotate Token
+
+<span className="method-badge method-post">POST</span> `/api/user/tokens/:id/rotate`
+
+Generate a new token value for an existing key. The old value is invalid immediately; the key's name, scopes, rate limit, whitelist, and expiry are retained.
+
+**Response -- 200 OK:** `TokenCreatedResponse` containing the new `token` value.
 
 ---
 
 ### Delete Token
 
-<span className="method-badge method-delete">DELETE</span> `/api/admin/tokens/:id`
+<span className="method-badge method-delete">DELETE</span> `/api/user/tokens/:id`
 
-Permanently delete an API token. Requests using this token will immediately start failing with `401`. Regular users can only delete their own tokens.
+Permanently delete an API token. Requests using this token start failing immediately. Regular users can only delete their own tokens.
 
 **Path Parameters:**
 
@@ -1267,7 +1275,7 @@ Retrieve all registered users.
 
 <span className="method-badge method-post">POST</span> `/api/admin/users`
 
-Create a new user with a specified role.
+Create a new user account through the admin API. Only the `user` role can be created via this endpoint; creating administrators is not allowed through the API.
 
 **Request Body:**
 
@@ -1276,7 +1284,7 @@ Create a new user with a specified role.
 | `email`    | `string` | Yes      | Email address (must be unique).          |
 | `username` | `string` | Yes      | Display name (1--50 characters).         |
 | `password` | `string` | Yes      | Password (minimum 6 characters).         |
-| `role`     | `string` | No       | `admin` or `user`. Default: `user`.      |
+| `role`     | `string` | No       | `user` only (default `user`); `admin` is rejected. |
 
 <Tabs>
 <TabItem value="curl" label="curl">
@@ -1289,7 +1297,7 @@ curl -X POST http://localhost:9527/api/admin/users \
     "email": "newadmin@example.com",
     "username": "newadmin",
     "password": "secure-password",
-    "role": "admin"
+    "role": "user"
   }'
 ```
 
@@ -1366,7 +1374,7 @@ print(f"Created user ID: {response.json()['data']['id']}")
 
 <span className="method-badge method-put">PUT</span> `/api/admin/users/:id`
 
-Update a user's profile or role. All fields are optional.
+Update a user's email, username, or role. All fields are optional. Granting the `admin` role through this endpoint is rejected.
 
 **Path Parameters:**
 
@@ -1380,7 +1388,7 @@ Update a user's profile or role. All fields are optional.
 | ---------- | -------- | -------- | -------------------------- |
 | `email`    | `string` | No       | New email (must be unique). |
 | `username` | `string` | No       | New display name.          |
-| `role`     | `string` | No       | New role: `admin` or `user`. |
+| `role`     | `string` | No       | New role: `user` only (`admin` is rejected). |
 
 **Response -- 200 OK:**
 
@@ -1401,10 +1409,10 @@ Update a user's profile or role. All fields are optional.
 
 <span className="method-badge method-delete">DELETE</span> `/api/admin/users/:id`
 
-Permanently delete a user account.
+Permanently delete a user account. Admin accounts cannot be deleted through this API; delete regular users only.
 
 :::caution
-You cannot delete the last admin user. This safeguard prevents locking yourself out of the admin interface.
+Deleting a user also deletes their API tokens and leaves their devices/messages unlinked according to foreign-key rules. Admin accounts are protected from deletion through this endpoint.
 :::
 
 **Path Parameters:**
@@ -1423,5 +1431,5 @@ You cannot delete the last admin user. This safeguard prevents locking yourself 
 
 | HTTP Status | Error                              | Description                                    |
 | ----------- | ---------------------------------- | ---------------------------------------------- |
-| `400`       | `Cannot delete the last admin user` | At least one admin account must remain.        |
+| `400`       | `cannot delete admin users` | Admin accounts cannot be deleted through this API. |
 | `404`       | `User not found`                   | The specified user does not exist.              |

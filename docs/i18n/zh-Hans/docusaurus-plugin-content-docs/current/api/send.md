@@ -23,8 +23,8 @@ http://<your-host>:9527/api/v1/send
 
 | 方式 | Header 值 | 说明 |
 |------|----------|------|
-| **API Key** | `Bearer nh_xxxxxxxx` | 长期有效的密钥，具有通道权限、速率限制和 IP 白名单。通过 [Admin API](./admin#token-management) 创建。 |
-| **JWT** | `Bearer eyJxxxxx.xxxx.xxxx` | 通过[登录](./user#login)获取的短期令牌。无权限范围限制。 |
+| **API Key** | `Bearer nfkey_xxxxxxxx` | 长期有效的密钥，具有通道权限、速率限制和 IP 白名单。通过 [User API](./user#token-management) 或管理后台创建。 |
+| **JWT** | `Bearer eyJxxxxx.xxxx.xxxx` | 通过[登录](./user#login-client)获取的短期令牌。无权限范围限制。 |
 
 API Key 携带一个或多个**权限范围**，决定 Key 可以通过哪些通道类型发送：
 
@@ -52,10 +52,10 @@ API Key 携带一个或多个**权限范围**，决定 Key 可以通过哪些通
 | `channel` | `string` | **是** | — | 通道类型：`email`、`sms` 或 `push`。 |
 | `to` | `string` | **是** | — | 接收地址：邮箱、手机号或推送客户端 UUID（`*` 为广播）。 |
 | `subject` | `string` | 否 | `null` | 消息主题（主要用于邮件）。 |
-| `body` | `string` | 否* | `null` | 消息正文。*`body` 和 `template` 至少提供一个。 |
+| `body` | `string` | 否* | `null` | 消息正文。*`body`、`template` 和 `attachment` 至少提供一个。 |
 | `template` | `string` | 否 | `null` | 模板名称，从模板表中查找。 |
 | `variables` | `object` | 否 | `null` | 模板变量键值对，用于 `{{var}}` / `{{var \| default:"value"}}` 替换。 |
-| `idempotencyKey` | `string` | 否 | `null` | 幂等键，用于去重。见[幂等性](#幂等性)。 |
+| `idempotencyKey` | `string` | 否 | `null` | 当前用户范围内的去重键。见[幂等性](#幂等性)。 |
 | `topic` | `string` | 否 | `null` | 主题名称（解析为当前用户下的主题 ID）。 |
 | `tags` | `string[]` | 否 | `[]` | 标签数组。 |
 | `priority` | `number` | 否 | `0` | 优先级（越高越先投递）。 |
@@ -64,6 +64,7 @@ API Key 携带一个或多个**权限范围**，决定 Key 可以通过哪些通
 | `scheduledAt` | `string` | 否 | `null` | 定时投递：`"YYYY-MM-DD HH:MM:SS"` 或 ISO 8601。 |
 | `delay` | `string` | 否 | `null` | 延迟投递：`30s`、`5m`、`1h`、`2d`、`1w`。或绝对时间。 |
 | `attachment` | `object` | 否 | `null` | 文件附件。见[附件](#附件)。 |
+| `level` | `string` | 否 | `"info"` | 严重级别：`info`、`warning`、`error`、`critical`、`debug`，影响客户端通知行为。 |
 
 #### 附件对象
 
@@ -77,11 +78,12 @@ API Key 携带一个或多个**权限范围**，决定 Key 可以通过哪些通
 
 ### 校验规则
 
-1. `body` 和 `template` 至少一个非空 → `400 "either body or template is required"`
+1. `body`、`template`、`attachment` 至少一个非空 → `400 "body, template, or attachment is required"`
 2. `channel` 必须是 `email`、`sms` 或 `push` → `400 "invalid channel type: <value>"`
 3. 指定的模板不存在 → `404 "template '<name>' not found"`
 4. `scheduledAt` 格式无效 → `400 "invalid datetime format: <value>"`
 5. `delay` 格式无效 → `400 "invalid delay format: <value>"`
+6. `level` 必须是 `info`、`warning`、`error`、`critical` 或 `debug` → `400 "unknown level '<value>': expected one of info, warning, error, critical, debug"`
 
 ### 响应
 
@@ -109,7 +111,7 @@ API Key 携带一个或多个**权限范围**，决定 Key 可以通过哪些通
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "push",
@@ -130,7 +132,7 @@ curl -X POST http://localhost:9527/api/v1/send \
 const response = await fetch("http://localhost:9527/api/v1/send", {
   method: "POST",
   headers: {
-    Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -159,7 +161,7 @@ import requests
 response = requests.post(
     "http://localhost:9527/api/v1/send",
     headers={
-        "Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         "Content-Type": "application/json",
     },
     json={
@@ -205,7 +207,7 @@ func main() {
 
 	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequest("POST", "http://localhost:9527/api/v1/send", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+	req.Header.Set("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
@@ -229,7 +231,7 @@ $ch = curl_init('http://localhost:9527/api/v1/send');
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => [
-        'Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        'Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
         'Content-Type: application/json',
     ],
     CURLOPT_POSTFIELDS => json_encode([
@@ -262,7 +264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new();
     let resp = client
         .post("http://localhost:9527/api/v1/send")
-        .header("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        .header("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         .json(&json!({
             "channel": "push",
             "to": "device-uuid-1234",
@@ -326,7 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send/batch \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "messages": [
@@ -344,7 +346,7 @@ curl -X POST http://localhost:9527/api/v1/send/batch \
 const response = await fetch("http://localhost:9527/api/v1/send/batch", {
   method: "POST",
   headers: {
-    Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -375,7 +377,7 @@ import requests
 response = requests.post(
     "http://localhost:9527/api/v1/send/batch",
     headers={
-        "Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         "Content-Type": "application/json",
     },
     json={
@@ -418,7 +420,7 @@ func main() {
 
 	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequest("POST", "http://localhost:9527/api/v1/send/batch", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+	req.Header.Set("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, _ := http.DefaultClient.Do(req)
@@ -439,7 +441,7 @@ $ch = curl_init('http://localhost:9527/api/v1/send/batch');
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => [
-        'Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        'Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
         'Content-Type: application/json',
     ],
     CURLOPT_POSTFIELDS => json_encode([
@@ -471,7 +473,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new();
     let resp = client
         .post("http://localhost:9527/api/v1/send/batch")
-        .header("Authorization", "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        .header("Authorization", "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         .json(&json!({
             "messages": [
                 {"channel": "email", "to": "alice@example.com", "subject": "批量通知", "body": "你好 Alice！"},
@@ -533,7 +535,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - 相同 key 已存在时返回已有消息 ID。
-- Key 全局唯一，非按 token 或通道隔离。
+- Key **按用户唯一**，不是全局唯一，也不按 token 或通道隔离；不同用户可以使用相同 Key，同一用户的所有 token 和通道共享该命名空间。
+- 并发请求由数据库唯一约束裁决：失败方返回成功方的消息 ID。
 - 在模板解析**之前**检查。
 
 ---
@@ -574,7 +577,7 @@ UTC 时间。若为过去时间则立即可投递。
 
 ```bash
 curl -X POST http://localhost:9527/api/user/upload \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -F "file=@report.pdf"
 ```
 
@@ -630,10 +633,11 @@ curl -X POST http://localhost:9527/api/user/upload \
 
 | HTTP | 错误 | 说明 |
 |------|------|------|
-| `400` | `either body or template is required` | `body` 和 `template` 均未提供。 |
+| `400` | `body, template, or attachment is required` | `body`、`template` 和 `attachment` 均未提供。 |
 | `400` | `invalid channel type: <value>` | `channel` 不是 `email`、`sms` 或 `push`。 |
 | `400` | `invalid datetime format: <value>` | `scheduledAt` 格式无效。 |
 | `400` | `invalid delay format: <value>` | `delay` 格式无效。 |
+| `400` | `unknown level '<value>'...` | `level` 不是受支持的严重级别。 |
 | `400` | `invalid json: <detail>` | 请求体非合法 JSON。 |
 | `401` | `missing Authorization header` | 缺少 `Authorization` Header。 |
 | `401` | `invalid API token` | Token 不存在。 |

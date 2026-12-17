@@ -35,12 +35,12 @@ cd notifyhub
 
 ```bash
 cd crates
-cargo build --release
+cargo build --release --workspace
 ```
 
 This produces two binaries:
 - `target/release/notifyhub-server` -- The API server
-- `target/release/notifyhub` -- The CLI tool
+- `target/release/notifyhub-cli` -- The CLI tool (invoked with subcommands such as `send`, `status`, `listen`, `config`)
 
 ### 3. Build the web frontend
 
@@ -121,12 +121,12 @@ From the admin dashboard, navigate to **Tokens** and create a new API token. Alt
 
 ```bash
 # Configure the CLI
-./target/release/notifyhub config set server http://localhost:9527
-./target/release/notifyhub config set username admin
-./target/release/notifyhub config set password admin123
+./target/release/notifyhub-cli config set server http://localhost:9527
+./target/release/notifyhub-cli config set username admin
+./target/release/notifyhub-cli config set password admin123
 
-# Login and save JWT
-./target/release/notifyhub login
+# The CLI logs in and saves a JWT when a command needs authentication (for example listen)
+./target/release/notifyhub-cli config get
 ```
 
 Or use the API directly:
@@ -139,13 +139,13 @@ TOKEN=$(curl -s -X POST http://localhost:9527/api/auth/login \
   | jq -r '.data.token')
 
 # Create an API token
-curl -s -X POST http://localhost:9527/api/admin/tokens \
+curl -s -X POST http://localhost:9527/api/user/tokens \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name":"my-app","scopes":["email","sms","push"]}'
 ```
 
-The response includes the token string (prefixed with `nh_`). Save it -- you will need it to send messages.
+The response includes the token string (prefixed with `nfkey_`). Save it -- you will need it to send messages.
 
 ### Step 2: Create a channel
 
@@ -173,7 +173,7 @@ curl -s -X POST http://localhost:9527/api/admin/channels \
 ```
 
 :::tip
-Channel credentials are encrypted with AES-256-GCM before being stored in the database. Your SMTP password is never stored in plaintext.
+Sensitive channel fields are masked in admin API responses; the channel configuration itself is stored in the SQLite data directory, so protect that directory and its backups.
 :::
 
 ### Step 3: Send a message
@@ -182,7 +182,7 @@ Use your API token to send a notification:
 
 ```bash
 curl -s -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "email",

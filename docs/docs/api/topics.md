@@ -85,7 +85,7 @@ Retrieve topics accessible to the authenticated user (own topics + preset topics
 
 ```bash
 curl "http://localhost:9527/api/v1/topic?search=claude&limit=10" \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
 </TabItem>
@@ -94,7 +94,7 @@ curl "http://localhost:9527/api/v1/topic?search=claude&limit=10" \
 ```javascript
 const response = await fetch(
   "http://localhost:9527/api/v1/topic?search=claude&limit=10",
-  { headers: { Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" } }
+  { headers: { Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" } }
 );
 const result = await response.json();
 for (const topic of result.data) {
@@ -110,7 +110,7 @@ import requests
 
 response = requests.get(
     "http://localhost:9527/api/v1/topic",
-    headers={"Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+    headers={"Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
     params={"search": "claude", "limit": 10},
 )
 for topic in response.json()["data"]:
@@ -218,7 +218,7 @@ This creates a new topic with the preset's icon but a custom display name.
 ```bash
 # Create a simple topic
 curl -X POST http://localhost:9527/api/v1/topic \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "deploy-alerts",
@@ -228,7 +228,7 @@ curl -X POST http://localhost:9527/api/v1/topic \
 
 # Fork from a preset topic
 curl -X POST http://localhost:9527/api/v1/topic \
-  -H "Authorization: Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "my-codex",
@@ -244,7 +244,7 @@ curl -X POST http://localhost:9527/api/v1/topic \
 const response = await fetch("http://localhost:9527/api/v1/topic", {
   method: "POST",
   headers: {
-    Authorization: "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    Authorization: "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -266,7 +266,7 @@ import requests
 
 response = requests.post(
     "http://localhost:9527/api/v1/topic",
-    headers={"Authorization": "Bearer nh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+    headers={"Authorization": "Bearer nfkey_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
     json={
         "name": "deploy-alerts",
         "displayName": "Deploy Alerts",

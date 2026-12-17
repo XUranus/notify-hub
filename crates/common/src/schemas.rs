@@ -102,7 +102,9 @@ pub struct UpdateUserRequest {
 #[derive(Debug, Clone, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangePasswordRequest {
+    #[serde(alias = "currentPassword", alias = "old_password")]
     pub old_password: String,
+    #[serde(alias = "new_password")]
     #[validate(length(min = 6))]
     pub new_password: String,
 }

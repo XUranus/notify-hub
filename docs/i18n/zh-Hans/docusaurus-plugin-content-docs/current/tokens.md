@@ -11,12 +11,12 @@ description: 管理用于 NotifyHub API 认证的 API Key。
 ## Key 结构
 
 ```text
-nh_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
+nfkey_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
 ```
 
 | 部分 | 说明 |
 |---|---|
-| `nh_` | 固定前缀，标识该 Key 为 NotifyHub Key |
+| `nfkey_` | 固定前缀，标识该 Key 为 NotifyHub Key |
 | `a1b2c3...o5p6` | 32 位 nanoid 字符串（URL 安全，密码学随机生成） |
 
 每个 Key 携带以下元数据：
@@ -25,13 +25,15 @@ nh_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
 |---|---|---|
 | `id` | number | Key 内部 ID |
 | `name` | string | 人类可读的标签名称 |
-| `token` | string | 完整的 Bearer Token（仅在创建时显示一次） |
+| `token` | string | Bearer Key 值（已认证的所有者/管理员可通过令牌接口获取） |
 | `scopes` | string[] | 该 Key 可使用的渠道类型：`email`、`sms`、`push` |
 | `rateLimit` | number | 每分钟最大请求数（滑动窗口） |
-| `ipWhitelist` | string[] | 允许的来源 IP；为空表示不限制 |
+| `ipWhitelist` | string[] \| null | 允许的来源 IP 或 CIDR 网段；为空/null 表示不限制 |
 | `enabled` | boolean | Key 是否启用 |
-| `userId` | number | 该 Key 的所有者 |
-| `lastUsedAt` | string \| null | 上次 API 调用的 ISO 时间戳 |
+| `lastUsedAt` | number \| null | 上次 API 调用的 Unix 时间戳 |
+| `createdAt` | number | 创建时间的 Unix 时间戳 |
+
+每个用户最多可创建 **5 个 API Key**。创建时可通过 `expiresIn` 设置过期时间，可选值为 `1d`、`7d`、`30d`、`365d` 或 `never`（默认 `never`）。创建响应会返回 `expiresAt`（Unix 时间戳，或非过期 Key 为 `null`）。
 
 ## 创建 Key
 
@@ -40,19 +42,20 @@ nh_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
 1. 登录 NotifyHub 管理面板。
 2. 在侧边栏中点击 **API Keys**。
 3. 点击 **Create Key**。
-4. 配置名称、作用域和速率限制。
-5. **立即复制 Key** -- Key 仅显示一次。
+4. 配置名称、作用域、速率限制和可选的过期时间。
+5. **将 Key 复制到密钥管理器** -- 所有者/管理员可通过已认证接口再次查看 Key 值，因此必须将其视为敏感凭据。
 
 ### 通过 API
 
 ```bash
-curl -X POST http://localhost:9527/api/admin/tokens \
+curl -X POST http://localhost:9527/api/user/tokens \
   -H "Authorization: Bearer <your-jwt>" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Production Backend",
     "scopes": ["email", "sms"],
-    "rateLimit": 120
+    "rateLimit": 120,
+    "expiresIn": "30d"
   }'
 ```
 
@@ -64,15 +67,16 @@ curl -X POST http://localhost:9527/api/admin/tokens \
   "data": {
     "id": 4,
     "name": "Production Backend",
-    "token": "nh_x9y8z7w6v5u4t3s2r1q0p9o8n7m6l5k4",
+    "token": "nfkey_x9y8z7w6v5u4t3s2r1q0p9o8n7m6l5k4",
     "scopes": ["email", "sms"],
-    "rateLimit": 120
+    "rateLimit": 120,
+    "expiresAt": 1734739200
   }
 }
 ```
 
 :::warning
-`token` 字段仅在创建时返回一次。请安全存储。如果遗失，请创建新 Key 并撤销旧 Key。
+请将 API Key 视为敏感凭据。所有者/管理员可通过已认证的令牌接口和管理界面获取 Key 值；请安全保存，泄露后立即轮换或吊销。
 :::
 
 ## Key 作用域
@@ -95,7 +99,7 @@ curl -X POST http://localhost:9527/api/admin/tokens \
 
 ## 速率限制
 
-每个 Key 都有基于滑动窗口算法的每分钟速率限制。超出限制时，API 返回 `429 Too Many Requests` 并附带 `Retry-After` 头。
+每个 Key 都有基于滑动窗口算法的每分钟速率限制。超出限制时，API 返回 `429 Too Many Requests` 并附带 `Retry-After` 头。批量发送会按批次中的每条消息分别扣减配额，不能绕过每分钟限制。
 
 ```text
 Rate Limit: 60 requests/minute
@@ -118,13 +122,13 @@ Rate Limit: 60 requests/minute
 
 ## IP 白名单
 
-配置 IP 白名单后，API 仅接受来自指定 IP 的请求。其他 IP 将收到 `403 Forbidden`。
+配置 IP 白名单后，API 仅接受来自匹配 IP 或 CIDR 网段的请求。其他 IP 将收到 `403 Forbidden`。
 
 ```json
-{ "ipWhitelist": ["203.0.113.10", "198.51.100.5"] }
+{ "ipWhitelist": ["203.0.113.10", "192.168.1.0/24", "2001:db8::/32"] }
 ```
 
-空数组表示不限制 IP。
+空数组或 `null` 表示不限制 IP，支持 IPv4/IPv6 精确地址和 CIDR 前缀。
 
 :::tip
 对于具有静态 IP 的生产环境后端服务，建议使用 IP 白名单。开发环境下可留空。
@@ -166,7 +170,7 @@ graph LR
 
 ```bash
 curl -X POST http://localhost:9527/api/v1/send \
-  -H "Authorization: Bearer nh_your_token_here" \
+  -H "Authorization: Bearer nfkey_your_token_here" \
   -H "Content-Type: application/json" \
   -d '{
     "channel": "email",
@@ -225,7 +229,9 @@ def send_notification(to: str, subject: str, body: str) -> dict:
 |---|---|---|---|
 | 列出 Key | GET | `/api/user/tokens` | JWT（管理员查看全部，普通用户查看自己的） |
 | 创建 Key | POST | `/api/user/tokens` | JWT |
+| 获取 Key | GET | `/api/user/tokens/:id` | JWT（所有者或管理员） |
 | 更新 Key | PUT | `/api/user/tokens/:id` | JWT（所有者或管理员） |
+| 轮换 Key | POST | `/api/user/tokens/:id/rotate` | JWT（所有者或管理员） |
 | 删除 Key | DELETE | `/api/user/tokens/:id` | JWT（所有者或管理员） |
 
-已禁用的 Key（`enabled: false`）会拒绝所有请求并返回 `401 Unauthorized`。通过将 `enabled` 重新设置为 `true` 可重新启用。
+轮换 Key 会立即替换令牌值，旧值立即失效。未启用的 Key 返回 `403 Forbidden`（`token is disabled`），过期的 Key 返回 `401 Unauthorized`（`token has expired`）。

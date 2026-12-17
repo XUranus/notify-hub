@@ -45,7 +45,7 @@ sequenceDiagram
 
 `POST /api/v1/send` 接收消息负载并立即返回：
 
-1. **认证**：DualAuth — 支持 JWT 或 API Key（`nh_...` 前缀）。
+1. **认证**：DualAuth — 支持 JWT 或 API Key（`nfkey_...` 前缀）。
 2. **幂等性**：若提供了 `idempotencyKey` 且已存在，返回已有消息。
 3. **模板渲染**：若设置了 `template`，渲染 `{{var}}` / `{{var | default:"value"}}` 占位符。
 4. **通道解析**：查找请求类型的默认启用通道。
@@ -95,7 +95,7 @@ SSE/WS 消息同时也持久化到 `push_messages` 表。客户端断连后重�
    - **无保留策略**（`messageExpiryDays = -1`）：删除 `push_messages` 和源 `messages` 记录。
    - **有保留策略**：更新源 `messages` 状态为 `"delivered"`。
 
-Poll 模式在拉取时**自动 ACK**（无需显式调用）。SSE/WS 客户端必须显式 ACK。
+所有模式都必须通过 `POST /api/user/push/ack` 显式 ACK。Poll 接口**不会**将返回行标记为已送达；客户端需在存储/处理后发送 ACK，避免处理前崩溃造成消息丢失。
 
 ---
 
@@ -143,9 +143,9 @@ Authorization: Bearer {jwt}
 
 **工作原理：**
 - 客户端定期调用此接口（默认每 5 秒）。
-- 服务器返回所有 `delivered = 0` 的 `push_messages`，最多 `limit` 条（最大 200）。
-- 服务器**自动 ACK**所有返回的消息（标记 `delivered = 1`）。
-- 无新消息时返回空数组 `[]`。
+- 服务器返回该用户/客户端所有 `delivered = 0` 的 `push_messages`，最多 `limit` 条（默认 50，最大 200）。
+- 返回的行保持 `delivered = 0`，客户端存储后通过 `POST /api/user/push/ack` 确认。
+- 没有未送达消息时返回空数组 `[]`。
 
 **适用场景：**
 - 持久连接不可靠的环境（不稳定网络、移动设备省电）。
@@ -160,7 +160,7 @@ Authorization: Bearer {jwt}
 | 持久连接 | ✅ | ✅ | ❌ |
 | 省电（移动端） | ⚠️ 一般 | ⚠️ 一般 | ✅ |
 | 代理兼容性 | ✅ | ⚠️ 可能需要 WSS | ✅ |
-| 自动 ACK | ❌ | ❌ | ✅ |
+| 需显式 ACK | ✅ | ✅ | ✅ |
 | 重连复杂度 | 低 | 低 | 无 |
 | 每客户端服务端内存 | ~KB（广播槽） | ~KB（广播槽） | 无 |
 
@@ -251,7 +251,9 @@ FCM 投递与用户选择的自建模式（SSE/WS/Poll）**并行运行**，不�
 - **模式选择**：通过 UI 显式切换，存储在 `config.toml`。
 - **无自动降级**：每个模式以指数退避（5s 到 120s）自行重试。
 - **JWT 刷新**：收到 401 时调用 `try_refresh_jwt()`，用存储的凭据重新登录并注册。
-- **通知防抖**：与 Android 相同的 3 秒静默窗口。
+- **启动/积压补偿**：每次建立连接进入 catch-up 阶段，在初始积压排空期间暂缓通知。SSE/WS 根据服务端 `hasMore` 判断结束，Poll 以 `limit=200` 连续翻页直到空页。结束后 ≤ 5 条逐条通知，> 5 条只显示一条本地化汇总（如 `收到N条新通知` / `N new notifications`），不再逐条弹窗；30 秒无活动有兜底结束机制。
+- **国际化**：托盘、通知汇总与连接状态通知跟随配置/系统语言（`en`、`zh`、`ja`、`ko`）。
+- **界面**：消息视图使用主题头像，主题列表使用自然高度，卡片视图按需动态虚拟化，仅渲染/测量可见卡片。
 
 ### 图片自动下载
 
@@ -310,7 +312,7 @@ ACK 调用最多重试 **3 次**，间隔 1 秒。ACK 失败不会导致当前�
 
 ### 广播滞后
 
-内存广播通道每客户端有 64 个槽位的缓冲区。若客户端落后（如网络慢），`Lagged` 错误会被静默跳过。丢失的消息仍在 `push_messages` 中，会在下次连接刷新或 Poll 时投递。
+内存广播通道每客户端有 64 个槽位的缓冲区。若客户端落后（如网络慢），服务端收到 `Lagged` 后会立即从 `push_messages` 中按该连接已发送的最后一个 rowid 之后重新同步积压；已发送的行通过连接级去重集合过滤，未 ACK 的行仍持久化在数据库中。
 
 ---
 
@@ -321,9 +323,10 @@ ACK 调用最多重试 **3 次**，间隔 1 秒。ACK 失败不会导致当前�
 `PushState` 是 `Arc<RwLock<>>` 保护的 `HashMap<String, broadcast::Sender<Value>>`：
 
 - 每个客户端 UUID 拥有 `broadcast::channel(64)` — 64 个槽位用于突发处理。
-- `subscribe(uuid)`：获取或创建广播通道，返回 `Receiver`。
-- `notify(uuid, msg)`：通过广播发送。若无订阅者，消息从广播中静默丢弃（但持久化在数据库中）。
-- **过期清理**：每 300 秒运行一次，移除零接收者的通道。
+- 空的客户端 UUID 使用按用户隔离的通配 channel（`user:{user_id}`），避免跨用户串台。
+- `subscribe(user_id, uuid)`：在开始积压分页前获取或创建通道并返回 `Receiver`，避免积压与实时流之间的竞态。
+- `notify(user_id, uuid, msg)`：向目标客户端通道发送；若该用户存在通配通道也一并发送。若无订阅者，消息从广播中丢弃但持久化在 `push_messages`。
+- **过期清理**：定期运行，移除零接收者的通道。
 
 ### 数据库表
 
@@ -352,6 +355,7 @@ ACK 调用最多重试 **3 次**，间隔 1 秒。ACK 失败不会导致当前�
 | `arch` | TEXT | CPU 架构 |
 | `desktop` | TEXT | 平台（android/desktop/cli） |
 | `app_version` | TEXT | 客户端版本 |
+| `device_type` | TEXT | `phone`、`tablet`、`desktop` 或空 |
 | `fcm_token` | TEXT | Firebase 注册令牌 |
 | `connection_mode` | TEXT | 最后使用的模式（sse/ws/poll） |
 | `last_seen_at` | TEXT | 最后活动时间 |
