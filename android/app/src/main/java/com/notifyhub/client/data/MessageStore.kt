@@ -15,6 +15,29 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 
+/**
+ * Whether an incoming copy of an existing message carries more content than the stored row.
+ *
+ * FCM data payloads are capped at 4 KB, so a message first saved from FCM can have a
+ * truncated body and/or missing optional fields. A later SSE/WS/poll copy (or a fetched
+ * full row) must replace those content fields while read/flag/local-image state is preserved.
+ */
+internal fun shouldReplaceContent(incoming: PushMessage, existing: MessageEntity): Boolean {
+    if (incoming.body.length != existing.body.length) return incoming.body.length > existing.body.length
+    if (incoming.title.length != existing.title.length) return incoming.title.length > existing.title.length
+    val incomingMeta = listOfNotNull(
+        incoming.tags, incoming.url, incoming.attachment, incoming.format,
+        incoming.topicId, incoming.topicName, incoming.topicDisplayName,
+        incoming.topicDescription, incoming.topicIcon,
+    ).sumOf { it.length }
+    val existingMeta = listOfNotNull(
+        existing.tags, existing.url, existing.attachment, existing.format,
+        existing.topicId, existing.topicName, existing.topicDisplayName,
+        existing.topicDescription, existing.topicIcon,
+    ).sumOf { it.length }
+    return incomingMeta > existingMeta
+}
+
 object MessageStore {
 
     private const val TAG = "MessageStore"
@@ -241,15 +264,37 @@ object MessageStore {
         if (messages.isEmpty()) return emptyList()
         val db = AppDatabase.getInstance(context)
 
+        val repairedIds = mutableSetOf<String>()
         val newMessages = db.withTransaction {
             val dao = db.messageDao()
             // De-duplicate within the batch as well as against the database.
-            val seen = mutableSetOf<String>()
-            val incomingIds = messages.mapNotNull { it.id }.filter { seen.add(it) }
-            val existingIds = dao.getExistingIds(incomingIds).toSet()
-            val fresh = messages
-                .distinctBy { it.id }
-                .filter { it.id !in existingIds }
+            val unique = messages.distinctBy { it.id }
+            val existing = dao.getByIds(unique.map { it.id }).associateBy { it.id }
+            val fresh = unique.filter { it.id !in existing }
+
+            val repaired = unique.mapNotNull { msg ->
+                val old = existing[msg.id] ?: return@mapNotNull null
+                if (!shouldReplaceContent(msg, old)) return@mapNotNull null
+                val incoming = msg.toEntity()
+                // Keep read/flag/local-image state; only refresh the message content. This
+                // repairs a record first stored from a truncated FCM payload when the full
+                // message later arrives over SSE/WS/poll or a full fetch.
+                old.copy(
+                    title = incoming.title,
+                    body = incoming.body,
+                    level = incoming.level,
+                    tags = incoming.tags,
+                    priority = incoming.priority,
+                    url = incoming.url,
+                    attachment = incoming.attachment,
+                    format = incoming.format,
+                    topicId = incoming.topicId,
+                    topicName = incoming.topicName,
+                    topicDisplayName = incoming.topicDisplayName,
+                    topicDescription = incoming.topicDescription,
+                    topicIcon = incoming.topicIcon,
+                )
+            }
 
             if (fresh.isNotEmpty()) {
                 dao.insertAll(fresh.map { it.toEntity() })
@@ -258,12 +303,20 @@ object MessageStore {
                 // anything, so the database grew without bound.
                 dao.trimToNewest(MAX_MESSAGES)
             }
+            if (repaired.isNotEmpty()) {
+                dao.updateAll(repaired)
+                repairedIds.addAll(repaired.map { it.id })
+                AppLogger.i(TAG, "Repaired ${repaired.size} message(s) with fuller content")
+            }
             fresh
         }
 
         val freshIds = newMessages.mapTo(mutableSetOf()) { it.id }
         for (msg in messages) {
-            if (msg.id !in freshIds) {
+            if (msg.id in freshIds) continue
+            if (msg.id in repairedIds) {
+                AppLogger.i(TAG, "Stored message content updated: id=${msg.id}")
+            } else {
                 AppLogger.w(TAG, "Duplicate message ignored: id=${msg.id}")
             }
         }

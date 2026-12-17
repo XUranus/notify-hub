@@ -265,6 +265,37 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
     }
 
     /**
+     * Fetch one push message by its push id with the full body and metadata.
+     *
+     * FCM data payloads are capped at 4 KB, so a long body can be truncated and optional
+     * fields dropped in the wake-up payload. Callers use this before persisting an FCM
+     * message so local history/details retain the complete message.
+     */
+    fun getPushMessage(id: String): PushMessage? {
+        val request = Request.Builder()
+            .url("${serverUrl.trimEnd('/')}/api/user/push/messages/$id")
+            .get()
+            .header("Authorization", "Bearer $jwtToken")
+            .build()
+
+        return try {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    AppLogger.w(TAG, "Fetch push message failed: ${resp.code}")
+                    return null
+                }
+                val body = resp.body?.string() ?: return null
+                val type = object : TypeToken<ApiResponse<PushMessage>>() {}.type
+                val apiResp: ApiResponse<PushMessage> = gson.fromJson(body, type)
+                apiResp.data
+            }
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Fetch push message error", e)
+            null
+        }
+    }
+
+    /**
      * Acknowledge messages on the server so they won't be re-delivered via poll.
      *
      * Returns whether the server accepted them. It used to swallow every exception and return

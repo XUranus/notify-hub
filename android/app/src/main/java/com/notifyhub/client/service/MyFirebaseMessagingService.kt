@@ -109,10 +109,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val createdAt = data["createdAt"]
         val priority = data["priority"]?.toIntOrNull() ?: 0
 
-        // Save to local database and always ACK to prevent server retries
         scope.launch {
             try {
-                val pushMsg = PushMessage(
+                val api = ApiClient(config.serverUrl, config.jwtToken)
+                // The FCM wake-up payload is capped at 4 KB: the worker truncates a long
+                // body and can drop optional fields to fit. Fetch the stored push row by
+                // id so local detail/history gets the complete message.
+                val fullMessage = api.getPushMessage(msgId)
+                val pushMsg = fullMessage ?: PushMessage(
                     id = msgId,
                     clientUuid = payloadUuid?.takeIf { it.isNotBlank() } ?: config.clientUuid,
                     title = title,
@@ -134,15 +138,23 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     // as UTC — shifting every FCM message by the device's offset.
                     createdAt = createdAt ?: java.time.OffsetDateTime.now().toString()
                 )
+                if (fullMessage != null) {
+                    AppLogger.d(TAG, "Fetched full FCM message: $msgId")
+                } else {
+                    AppLogger.w(TAG, "Full FCM message fetch failed; using payload fallback: $msgId")
+                }
                 val newMessages = MessageStore.save(this@MyFirebaseMessagingService, listOf(pushMsg))
                 AppLogger.d(TAG, "FCM message saved: $msgId (${newMessages.size} new)")
 
-                // Always ack to prevent server from retrying FCM delivery (L3 fix)
-                if (config.jwtToken.isNotBlank() && config.serverUrl.isNotBlank()) {
-                    val api = ApiClient(config.serverUrl, config.jwtToken)
+                // Only ack once the full message was fetched. If the fetch failed, leave
+                // the server push unacked: the normal reconnect/poll backlog redelivers the
+                // complete row and MessageStore.save replaces the truncated fallback body.
+                if (fullMessage != null) {
                     if (!api.ack(config.clientUuid, listOf(msgId))) {
                         AppLogger.e(TAG, "FCM ack failed", null)
                     }
+                } else {
+                    AppLogger.w(TAG, "Skipping FCM ack for $msgId so the full message can be redelivered")
                 }
 
                 // M3: Delegate to PollService's debounce pipeline if running,

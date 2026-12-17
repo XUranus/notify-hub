@@ -149,6 +149,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/user/push/client", patch(update_client))
         .route("/api/user/push/ack", post(ack_messages))
         .route("/api/user/push/poll", get(poll_messages))
+        .route("/api/user/push/messages/{id}", get(get_push_message))
         .route("/api/user/push/stream", get(stream_messages))
         .route("/api/user/push/ws", get(ws_handler))
         // Admin push client management (admin sees all, can delete any)
@@ -756,6 +757,42 @@ async fn poll_messages(
     let messages: Vec<serde_json::Value> = rows.iter().map(|r| r.to_json()).collect();
 
     Ok(Json(ApiResponse::ok(messages)))
+}
+
+/// Fetch one push message with its complete body and metadata.
+///
+/// FCM's data payload is capped at 4 KB, so the worker sends a truncated body and drops
+/// optional fields there. The Android client uses the push id from that payload to fetch
+/// this row before saving, instead of persisting the truncated copy.
+async fn get_push_message(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    let user_id: i64 = auth
+        .claims
+        .sub
+        .parse()
+        .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
+
+    let row: Option<PushMessageRow> = sqlx::query_as(
+        r#"SELECT pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body, pm.level,
+                  pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
+                  t.name as topic_name, t.display_name as topic_display_name,
+                  t.description as topic_description, t.icon as topic_icon
+           FROM push_messages pm
+           LEFT JOIN topics t ON t.id = pm.topic_id
+           WHERE pm.id = ? AND pm.user_id = ?"#,
+    )
+    .bind(&id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    match row {
+        Some(r) => Ok(Json(ApiResponse::ok(r.to_json()))),
+        None => Err(AppError::NotFound("message not found".into())),
+    }
 }
 
 // ── Auth helper: try Authorization header, then ?token= query param ──

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -57,8 +58,11 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun getById(id: String): MessageEntity?
 
-    @Query("SELECT id FROM messages WHERE id IN (:ids)")
-    suspend fun getExistingIds(ids: List<String>): List<String>
+    @Update
+    suspend fun updateAll(messages: List<MessageEntity>)
+
+    @Query("SELECT * FROM messages WHERE id IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<MessageEntity>
 
     @Query("SELECT MAX(received_at) FROM messages")
     suspend fun getLatestReceivedAt(): String?
