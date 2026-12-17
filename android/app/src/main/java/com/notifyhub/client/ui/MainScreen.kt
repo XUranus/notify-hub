@@ -865,7 +865,10 @@ fun MainScreen(
                         val unreadCount = group.messages.count { !it.read }
                         val displayName = group.topicDisplayName ?: group.topicName ?: I18n["no_topic"]
                         val topicDesc = group.topicDescription ?: ""
-                        val preview = latest.body.ifBlank { latest.title }.take(TOPIC_PREVIEW_MAX_CHARS)
+                        val preview = remember(latest.body, latest.title, latest.format) {
+                            previewText(latest.body, latest.format, TOPIC_PREVIEW_MAX_CHARS)
+                                .ifBlank { previewText(latest.title, null, TOPIC_PREVIEW_MAX_CHARS) }
+                        }
 
                         // The dismiss state is remembered with no keys, so its confirmValueChange
                         // lambda is the one created on this row's first composition and is never
@@ -1482,6 +1485,7 @@ private fun MessageItem(
     }
 
     val levelColor = levelColorFor(msg.level, inBadge = false)
+    val bodyPreview = remember(msg.body, msg.format) { previewText(msg.body, msg.format) }
 
     Row(
         modifier = Modifier
@@ -1502,14 +1506,19 @@ private fun MessageItem(
                 modifier = Modifier.padding(end = 8.dp).size(20.dp)
             )
         } else if (isTopicDetail) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(levelColor)
-                    .padding(top = 2.dp)
-            )
-            Spacer(Modifier.width(10.dp))
+            if (!msg.read) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(levelColor)
+                        .padding(top = 2.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+            } else {
+                // Keep read rows aligned with unread rows without showing a dot.
+                Spacer(Modifier.width(18.dp))
+            }
         } else {
             TopicAvatar(
                 topicIcon = msg.topicIcon,
@@ -1551,15 +1560,17 @@ private fun MessageItem(
                     fontWeight = if (msg.read) FontWeight.Normal else FontWeight.Black
                 )
             }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                msg.body,
-                fontSize = 13.sp,
-                fontWeight = if (msg.read) FontWeight.Normal else FontWeight.ExtraBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                color = if (msg.read) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
-            )
+            if (bodyPreview.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    bodyPreview,
+                    fontSize = 13.sp,
+                    fontWeight = if (msg.read) FontWeight.Normal else FontWeight.ExtraBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (msg.read) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                )
+            }
 
             // Extended fields: tags, url, attachment
             val parsedTags: List<String> = remember(msg.tags) {

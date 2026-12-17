@@ -81,7 +81,7 @@ object NotificationDispatcher {
         )
 
         val largeIcon = decodeTopicIcon(msg.topicIcon) ?: fallbackLogo(context)
-        val displayBody = truncateForNotification(msg.body)
+        val displayBody = truncateForNotification(msg.body, msg.format)
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID_PUSH)
             .setSmallIcon(R.drawable.ic_notification)

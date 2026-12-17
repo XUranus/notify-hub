@@ -94,45 +94,8 @@ fun MarkdownText(
     }
 }
 
-// Pre-compiled regexes for stripMarkdownForPreview (avoid per-render compilation)
-private val RE_CODE_BLOCK = Regex("```[\\s\\S]*?```")
-private val RE_INLINE_CODE = Regex("`([^`]+)`")
-private val RE_BOLD = Regex("\\*\\*(.+?)\\*\\*")
-private val RE_ITALIC_STAR = Regex("\\*(.+?)\\*")
-private val RE_BOLD_UNDER = Regex("__(.+?)__")
-private val RE_ITALIC_UNDER = Regex("_(.+?)_")
-private val RE_STRIKE = Regex("~~(.+?)~~")
-private val RE_HEADING = Regex("^#{1,6}\\s+", RegexOption.MULTILINE)
-private val RE_BULLET = Regex("^\\s*[-*+]\\s+", RegexOption.MULTILINE)
-private val RE_ORDERED = Regex("^\\s*\\d+\\.\\s+", RegexOption.MULTILINE)
-private val RE_IMAGE = Regex("!\\[.*?]\\(.*?\\)")
-private val RE_LINK = Regex("\\[([^]]+)]\\([^)]+\\)")
-private val RE_HR = Regex("^---+$", RegexOption.MULTILINE)
-private val RE_MATH_BLOCK = Regex("\\$\\$[\\s\\S]*?\\$\\$")
+// Math delimiter regex used by normalizeLatexDelimiters; preview stripping lives in PreviewText.kt.
 private val RE_MATH_DOLLAR = Regex("""(?<!\\)\$(?!\$)([^\n$]+?)(?<!\\)\$(?!\$)""")
-
-/**
- * Strip markdown formatting for preview rendering.
- * Removes inline code backticks, bold/italic markers, and leading bullet markers.
- */
-private fun stripMarkdownForPreview(body: String): String {
-    return normalizeLatexDelimiters(body)
-        .replace(RE_CODE_BLOCK, "[code]")
-        .replace(RE_INLINE_CODE, "$1")
-        .replace(RE_MATH_BLOCK, "[formula]")
-        .replace(RE_BOLD, "$1")
-        .replace(RE_ITALIC_STAR, "$1")
-        .replace(RE_BOLD_UNDER, "$1")
-        .replace(RE_ITALIC_UNDER, "$1")
-        .replace(RE_STRIKE, "$1")
-        .replace(RE_HEADING, "")
-        .replace(RE_BULLET, "• ")
-        .replace(RE_ORDERED, "• ")
-        .replace(RE_IMAGE, "[image]")
-        .replace(RE_LINK, "$1")
-        .replace(RE_HR, "—")
-        .trim()
-}
 
 // ── LaTeX / MathJax delimiter normalisation ────────────────────────────────
 private val RE_FENCE = Regex("^[ \\t]*(```|~~~)")
