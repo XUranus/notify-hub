@@ -1,7 +1,7 @@
 use crate::api::{ApiClient, PushMessage};
 use crate::config::AppConfig;
 use crate::messages::MessageStore;
-use crate::notify::show_notification;
+use crate::notify::show_connection_status;
 use crate::poll::{PollState, NotificationDebounce, ReconnectState, process_message, lock_mutex};
 use futures_util::{SinkExt, StreamExt};
 use notifyhub_common::constants::WS_CONNECT_TIMEOUT_SECS;
@@ -61,13 +61,14 @@ pub fn start_ws(
                         {
                             let mut s = lock_mutex(&state);
                             if s.error.is_some() {
-                                show_notification("NotifyHub", "Connection restored");
+                                show_connection_status(true);
                             }
                             s.last_poll = Some(chrono::Local::now().format("%H:%M:%S").to_string());
                             s.error = None;
                             s.was_connected = true;
                         }
 
+                        debounce.begin_catchup();
                         let (mut write, mut read) = ws_stream.split();
 
                         while let Some(msg) = read.next().await {
@@ -127,7 +128,7 @@ pub fn start_ws(
                         } else {
                             let mut s = lock_mutex(&state);
                             if s.was_connected {
-                                show_notification("NotifyHub", "Connection lost");
+                                show_connection_status(false);
                                 s.was_connected = false;
                             }
                             s.error = Some(format!("WebSocket HTTP {}", status));
@@ -151,7 +152,7 @@ pub fn start_ws(
                             log::error!("[WebSocket] Connection failed: {}", err_msg);
                             let mut s = lock_mutex(&state);
                             if s.was_connected {
-                                show_notification("NotifyHub", "Connection lost");
+                                show_connection_status(false);
                                 s.was_connected = false;
                             }
                             s.error = Some(format!("WebSocket: {}", err_msg));
@@ -162,7 +163,7 @@ pub fn start_ws(
                         log::warn!("[ws] Connection timed out (10s)");
                         let mut s = lock_mutex(&state);
                         if s.was_connected {
-                            show_notification("NotifyHub", "Connection lost");
+                            show_connection_status(false);
                             s.was_connected = false;
                         }
                         s.error = Some("WebSocket: connection timeout".to_string());
@@ -216,6 +217,11 @@ async fn handle_ws_message(
         return;
     }
 
+    let has_more = parsed.get("hasMore").and_then(|v| v.as_bool());
+    if has_more.is_none() && debounce.is_catchup() {
+        debounce.end_catchup();
+    }
+
     // Extract messages array
     let messages = match parsed.get("data").and_then(|d| d.as_array()) {
         Some(arr) => arr.clone(),
@@ -231,6 +237,9 @@ async fn handle_ws_message(
             ack_ids.push(msg.id.clone());
             process_message(&msg, msg_store, debounce, auto_download, server_url, "ws").await;
         }
+    }
+    if has_more == Some(false) {
+        debounce.end_catchup();
     }
 
     // Ack messages on server with retry

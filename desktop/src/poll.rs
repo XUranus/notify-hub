@@ -1,13 +1,16 @@
 use crate::api::{ApiClient, PushMessage};
 use crate::config::AppConfig;
 use crate::messages::{LocalMessage, MessageStore};
-use crate::notify::{show_notification, show_notification_with_icon, decode_topic_icon};
+use crate::notify::{show_notification, show_notification_with_icon, show_connection_status, decode_topic_icon};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
 const BATCH_NOTIFICATION_THRESHOLD: usize = 5;
 const DEBOUNCE_DELAY_MS: u64 = 3000;  // Wait 3 seconds of silence before notifying
+pub const POLL_PAGE_LIMIT: usize = 200;
+const POLL_DRAIN_MAX_PAGES: usize = 200;
+const CATCHUP_FALLBACK_MS: u64 = 30000;
 
 /// Lock a mutex, recovering from poisoning instead of panicking.
 pub fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -48,29 +51,131 @@ impl ReconnectState {
     }
 }
 
+struct DebounceState {
+    pending: Vec<LocalMessage>,
+    overflow_count: usize,
+    catchup: bool,
+    last_activity: std::time::Instant,
+}
+
 /// Notification debounce state: accumulates messages and flushes after silence.
 pub struct NotificationDebounce {
-    pending: Mutex<Vec<LocalMessage>>,
+    state: Mutex<DebounceState>,
     debounce_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    catchup_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     _msg_store: Arc<MessageStore>,
 }
 
 impl NotificationDebounce {
     pub fn new(msg_store: Arc<MessageStore>) -> Arc<Self> {
         Arc::new(Self {
-            pending: Mutex::new(Vec::new()),
+            state: Mutex::new(DebounceState {
+                pending: Vec::new(),
+                overflow_count: 0,
+                catchup: false,
+                last_activity: std::time::Instant::now(),
+            }),
             debounce_handle: Mutex::new(None),
+            catchup_handle: Mutex::new(None),
             _msg_store: msg_store,
         })
     }
 
+    fn reset_catchup_watchdog(self: &Arc<Self>) {
+        let debounce = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let should_end = {
+                    let st = lock_mutex(&debounce.state);
+                    if !st.catchup {
+                        return;
+                    }
+                    st.last_activity.elapsed() >= Duration::from_millis(CATCHUP_FALLBACK_MS)
+                };
+                if should_end {
+                    let _ = lock_mutex(&debounce.catchup_handle).take();
+                    debounce.end_catchup();
+                    return;
+                }
+            }
+        });
+        let mut guard = lock_mutex(&self.catchup_handle);
+        if let Some(old) = guard.replace(handle) {
+            old.abort();
+        }
+    }
+
+    /// Hold notifications while the initial backlog is being drained.
+    pub fn begin_catchup(self: &Arc<Self>) {
+        {
+            let mut st = lock_mutex(&self.state);
+            st.catchup = true;
+            st.last_activity = std::time::Instant::now();
+        }
+        let mut handle = lock_mutex(&self.debounce_handle);
+        if let Some(h) = handle.take() {
+            h.abort();
+        }
+        self.reset_catchup_watchdog();
+    }
+
+    pub fn is_catchup(&self) -> bool {
+        lock_mutex(&self.state).catchup
+    }
+
+    pub fn note_catchup_activity(&self) {
+        let mut st = lock_mutex(&self.state);
+        if st.catchup {
+            st.last_activity = std::time::Instant::now();
+        }
+    }
+
+    /// Finish a backlog drain and flush its accumulated notifications once.
+    pub fn end_catchup(&self) {
+        let was_catchup = {
+            let mut st = lock_mutex(&self.state);
+            let was = st.catchup;
+            st.catchup = false;
+            was
+        };
+        if !was_catchup {
+            return;
+        }
+        if let Some(h) = lock_mutex(&self.catchup_handle).take() {
+            h.abort();
+        }
+        if let Some(h) = lock_mutex(&self.debounce_handle).take() {
+            h.abort();
+        }
+        self.flush();
+    }
+
     /// Add messages to the pending queue and reset the debounce timer.
     pub fn push(self: &Arc<Self>, messages: Vec<LocalMessage>) {
-        {
-            let mut pending = lock_mutex(&self.pending);
-            pending.extend(messages);
+        if messages.is_empty() {
+            return;
         }
-        self.reset_timer();
+        let schedule = {
+            let mut st = lock_mutex(&self.state);
+            let total = st.overflow_count + st.pending.len() + messages.len();
+            if total > BATCH_NOTIFICATION_THRESHOLD {
+                st.overflow_count = total;
+                st.pending.clear();
+                st.pending.shrink_to_fit();
+            } else {
+                st.pending.extend(messages);
+            }
+            if st.catchup {
+                st.last_activity = std::time::Instant::now();
+                false
+            } else {
+                true
+            }
+        };
+        if schedule {
+            self.reset_timer();
+        }
     }
 
     /// Reset the debounce timer. After DEBOUNCE_DELAY_MS of silence, flush pending messages.
@@ -96,10 +201,26 @@ impl NotificationDebounce {
 
     /// Flush all pending messages: show notifications.
     fn flush(&self) {
-        let to_notify: Vec<LocalMessage> = {
-            let mut pending = lock_mutex(&self.pending);
-            std::mem::take(&mut *pending)
+        let (to_notify, overflow_count) = {
+            let mut st = lock_mutex(&self.state);
+            if st.catchup {
+                return;
+            }
+            let pending = std::mem::take(&mut st.pending);
+            let overflow = st.overflow_count;
+            st.overflow_count = 0;
+            (pending, overflow)
         };
+
+        if overflow_count > 0 {
+            log::info!("[debounce] Flushing {} pending message(s) as summary", overflow_count);
+            let locale = crate::i18n::current_locale();
+            show_notification(
+                "NotifyHub",
+                &crate::i18n::new_notifications(&locale, overflow_count),
+            );
+            return;
+        }
 
         if to_notify.is_empty() {
             return;
@@ -107,29 +228,12 @@ impl NotificationDebounce {
 
         log::info!("[debounce] Flushing {} pending message(s)", to_notify.len());
 
-        if to_notify.len() <= BATCH_NOTIFICATION_THRESHOLD {
-            // Few messages: show individual notifications
-            for msg in &to_notify {
-                let icon_path = msg.topic_icon.as_deref().and_then(decode_topic_icon);
-                if let Some(ref path) = icon_path {
-                    show_notification_with_icon(&msg.title, &msg.body, Some(&path.to_string_lossy()));
-                } else {
-                    show_notification(&msg.title, &msg.body);
-                }
-            }
-        } else {
-            // Many messages: show summary + last 3 individually
-            show_notification(
-                "NotifyHub",
-                &format!("{} new messages", to_notify.len()),
-            );
-            for msg in to_notify.iter().rev().take(3).collect::<Vec<_>>().iter().rev() {
-                let icon_path = msg.topic_icon.as_deref().and_then(decode_topic_icon);
-                if let Some(ref path) = icon_path {
-                    show_notification_with_icon(&msg.title, &msg.body, Some(&path.to_string_lossy()));
-                } else {
-                    show_notification(&msg.title, &msg.body);
-                }
+        for msg in &to_notify {
+            let icon_path = msg.topic_icon.as_deref().and_then(decode_topic_icon);
+            if let Some(ref path) = icon_path {
+                show_notification_with_icon(&msg.title, &msg.body, Some(&path.to_string_lossy()));
+            } else {
+                show_notification(&msg.title, &msg.body);
             }
         }
     }
@@ -209,6 +313,7 @@ pub async fn process_message(
     server_url: &str,
     source: &str,
 ) {
+    debounce.note_catchup_activity();
     let local_image_path = if auto_download {
         if let Some(ref att) = msg.attachment {
             try_download_image(att, server_url).await
@@ -307,6 +412,11 @@ pub fn start_polling(config: AppConfig, state: Arc<Mutex<PollState>>, msg_store:
         let rt = crate::create_runtime();
         let mut current_jwt = jwt;
         let mut reconnect_state = ReconnectState::new();
+        let mut catchup_pending = true;
+        {
+            let _guard = rt.enter();
+            debounce.begin_catchup();
+        }
 
         loop {
             // Check if polling should stop or mode changed
@@ -320,40 +430,49 @@ pub fn start_polling(config: AppConfig, state: Arc<Mutex<PollState>>, msg_store:
             let api = ApiClient::new(&server_url, &current_jwt);
 
             let poll_ok = rt.block_on(async {
-                match api.poll_with_status(&uuid).await {
-                    Ok((code, messages)) => {
-                        // Re-login on 401 (JWT expired)
-                        if code == 401 {
-                            match try_refresh_jwt(&server_url, &username, &password, &uuid, &name, "poll").await {
-                                Ok((new_jwt, _)) => {
-                                    current_jwt = new_jwt;
+                let mut pages = 0usize;
+                loop {
+                    match api.poll_with_status(&uuid).await {
+                        Ok((code, messages)) => {
+                            if code == 401 {
+                                match try_refresh_jwt(&server_url, &username, &password, &uuid, &name, "poll").await {
+                                    Ok((new_jwt, _)) => {
+                                        current_jwt = new_jwt;
+                                    }
+                                    Err(e) => {
+                                        let mut s = lock_mutex(&state);
+                                        s.error = Some(e);
+                                    }
                                 }
-                                Err(e) => {
-                                    let mut s = lock_mutex(&state);
-                                    s.error = Some(e);
-                                }
+                                return false;
                             }
-                            return false;
-                        }
 
-                        {
-                            let mut s = lock_mutex(&state);
-                            // Connection restored - notify if was previously disconnected
-                            if s.error.is_some() {
-                                show_notification("NotifyHub", "Connection restored");
+                            {
+                                let mut s = lock_mutex(&state);
+                                if s.error.is_some() {
+                                    show_connection_status(true);
+                                }
+                                s.last_poll = Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                                s.error = None;
+                                s.was_connected = true;
                             }
-                            s.last_poll = Some(chrono::Local::now().format("%H:%M:%S").to_string());
-                            s.error = None;
-                            s.was_connected = true;
-                        }
-                        log::info!("[poll] Received {} message(s) via Poll", messages.len());
-                        let ack_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
-                        for msg in messages {
-                            process_message(&msg, &msg_store, &debounce, auto_download, &server_url, "poll").await;
-                        }
-                        // Poll responses do not mark rows delivered server-side; ACK after storing
-                        // them, otherwise the same first page is returned on every poll forever.
-                        if !ack_ids.is_empty() {
+
+                            if messages.is_empty() {
+                                if catchup_pending {
+                                    debounce.end_catchup();
+                                    catchup_pending = false;
+                                }
+                                return true;
+                            }
+
+                            log::info!("[poll] Received {} message(s) via Poll", messages.len());
+                            let ack_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+                            for msg in &messages {
+                                process_message(msg, &msg_store, &debounce, auto_download, &server_url, "poll").await;
+                            }
+
+                            // Poll responses do not mark rows delivered server-side; ACK after storing
+                            // them, otherwise the same first page is returned on every poll forever.
                             let mut ack_ok = false;
                             for attempt in 0..3 {
                                 match api.ack(&uuid, &ack_ids).await {
@@ -368,20 +487,32 @@ pub fn start_polling(config: AppConfig, state: Arc<Mutex<PollState>>, msg_store:
                             }
                             if !ack_ok {
                                 log::error!("[poll] ACK failed after 3 attempts for {} messages", ack_ids.len());
+                                return false;
+                            }
+
+                            pages += 1;
+                            if catchup_pending {
+                                if pages >= POLL_DRAIN_MAX_PAGES {
+                                    debounce.end_catchup();
+                                    catchup_pending = false;
+                                    return true;
+                                }
+                                continue;
+                            }
+                            if messages.len() < POLL_PAGE_LIMIT || pages >= POLL_DRAIN_MAX_PAGES {
+                                return true;
                             }
                         }
-                        true
-                    }
-                    Err(e) => {
-                        log::error!("[poll] Poll error: {}", e);
-                        let mut s = lock_mutex(&state);
-                        // Connection lost - notify if was previously connected
-                        if s.was_connected {
-                            show_notification("NotifyHub", "Connection lost");
-                            s.was_connected = false;
+                        Err(e) => {
+                            log::error!("[poll] Poll error: {}", e);
+                            let mut s = lock_mutex(&state);
+                            if s.was_connected {
+                                show_connection_status(false);
+                                s.was_connected = false;
+                            }
+                            s.error = Some(e);
+                            return false;
                         }
-                        s.error = Some(e);
-                        false
                     }
                 }
             });
@@ -404,5 +535,6 @@ pub fn start_polling(config: AppConfig, state: Arc<Mutex<PollState>>, msg_store:
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
+        debounce.end_catchup();
     })
 }

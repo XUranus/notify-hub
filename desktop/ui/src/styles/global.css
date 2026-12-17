@@ -259,8 +259,10 @@
     .msg-card.msg-new { animation: msgFadeIn 0.35s cubic-bezier(0.16,1,0.3,1) forwards; }
     .msg-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; margin-top: 6px; }
     .msg-card:not(.unread) .msg-dot { visibility: hidden; }
-    .msg-topic-icon { width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--accent-soft); }
+    .msg-topic-icon { width: 36px; height: 36px; border-radius: 50%; flex-shrink: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); }
     .msg-topic-icon img { width: 100%; height: 100%; object-fit: cover; }
+    .msg-topic-icon .avatar-text { font-size: 0.9286rem; font-weight: 700; text-transform: uppercase; letter-spacing: -0.02em; }
+    .msg-topic-icon .avatar-bell { width: 20px; height: 20px; opacity: 0.7; }
     .msg-dot.info { background: var(--accent); }
     .msg-dot.warning { background: var(--warn); }
     .msg-dot.error { background: var(--error); }
@@ -277,7 +279,7 @@
     .msg-avatar .avatar-text { font-size: 0.8571rem; font-weight: 700; text-transform: uppercase; letter-spacing: -0.02em; }
 
     /* ── Topic View ── */
-    .topic-card { display: flex; align-items: flex-start; gap: 12px; padding: 14px 14px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background 0.1s; min-height: 100%; box-sizing: border-box; }
+    .topic-card { display: flex; align-items: flex-start; gap: 12px; padding: 14px 14px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background 0.1s; box-sizing: border-box; }
     .topic-card:hover { background: var(--accent-soft); }
     .topic-avatar { width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); overflow: hidden; }
     .topic-avatar img { width: 100%; height: 100%; object-fit: cover; }

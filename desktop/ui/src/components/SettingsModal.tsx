@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { api } from '../lib/tauri'
+import { LANGUAGES } from '../lib/i18n'
 
 /** Replace /home/user or $HOME prefix with ~ */
 function shortenPath(p: string): string {
@@ -226,7 +227,7 @@ export function SettingsModal({ app }: Props) {
               <div className="appearance-row">
                 <label className="appearance-label">{T.language}</label>
                 <select className="appearance-select" value={lang} onChange={e => setLang(e.target.value as any)}>
-                  <option value="en">English</option><option value="zh">中文</option><option value="ja">日本語</option><option value="ko">한국어</option>
+                  {LANGUAGES.map(l => <option key={l.value} value={l.value}>{l.label}</option>)}
                 </select>
               </div>
               <div className="appearance-row">

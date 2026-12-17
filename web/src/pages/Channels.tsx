@@ -27,23 +27,23 @@ interface Channel {
 
 interface SmtpPreset {
   id: string
-  name: string
+  nameKey: string
   host: string
   port: number
   secure: boolean
-  description: string
+  descriptionKey: string
 }
 
 const smtpPresets: SmtpPreset[] = [
-  { id: 'gmail', name: 'Gmail', host: 'smtp.gmail.com', port: 587, secure: false, description: 'Use App Password, not account password' },
-  { id: 'outlook', name: 'Outlook', host: 'smtp-mail.outlook.com', port: 587, secure: false, description: 'STARTTLS, use full email as username' },
-  { id: 'qq', name: 'QQ 邮箱', host: 'smtp.qq.com', port: 465, secure: true, description: 'Use authorization code, not QQ password' },
-  { id: 'foxmail', name: 'Foxmail', host: 'smtp.exmail.qq.com', port: 465, secure: true, description: 'Tencent enterprise email' },
-  { id: '163', name: '163 邮箱', host: 'smtp.163.com', port: 465, secure: true, description: 'Use authorization code, not login password' },
-  { id: '126', name: '126 邮箱', host: 'smtp.126.com', port: 465, secure: true, description: 'Use authorization code' },
-  { id: 'aliyun', name: '阿里企业邮', host: 'smtp.mxhichina.com', port: 465, secure: true, description: 'Alibaba Cloud enterprise email' },
-  { id: 'sendgrid', name: 'SendGrid', host: 'smtp.sendgrid.net', port: 587, secure: false, description: 'Username: "apikey", password: API key' },
-  { id: 'custom', name: 'Custom', host: '', port: 587, secure: false, description: 'Configure manually' },
+  { id: 'gmail', nameKey: 'channels.preset.gmail.name', host: 'smtp.gmail.com', port: 587, secure: false, descriptionKey: 'channels.preset.gmail.desc' },
+  { id: 'outlook', nameKey: 'channels.preset.outlook.name', host: 'smtp-mail.outlook.com', port: 587, secure: false, descriptionKey: 'channels.preset.outlook.desc' },
+  { id: 'qq', nameKey: 'channels.preset.qq.name', host: 'smtp.qq.com', port: 465, secure: true, descriptionKey: 'channels.preset.qq.desc' },
+  { id: 'foxmail', nameKey: 'channels.preset.foxmail.name', host: 'smtp.exmail.qq.com', port: 465, secure: true, descriptionKey: 'channels.preset.foxmail.desc' },
+  { id: '163', nameKey: 'channels.preset.163.name', host: 'smtp.163.com', port: 465, secure: true, descriptionKey: 'channels.preset.163.desc' },
+  { id: '126', nameKey: 'channels.preset.126.name', host: 'smtp.126.com', port: 465, secure: true, descriptionKey: 'channels.preset.126.desc' },
+  { id: 'aliyun', nameKey: 'channels.preset.aliyun.name', host: 'smtp.mxhichina.com', port: 465, secure: true, descriptionKey: 'channels.preset.aliyun.desc' },
+  { id: 'sendgrid', nameKey: 'channels.preset.sendgrid.name', host: 'smtp.sendgrid.net', port: 587, secure: false, descriptionKey: 'channels.preset.sendgrid.desc' },
+  { id: 'custom', nameKey: 'channels.preset.custom.name', host: '', port: 587, secure: false, descriptionKey: 'channels.preset.custom.desc' },
 ]
 
 const emptyFormData = {
@@ -156,9 +156,9 @@ export default function Channels() {
     const preset = smtpPresets.find((p) => p.id === presetId)
     if (preset && preset.id !== 'custom') {
       setFormData((prev) => {
-        const prevPresetNames = smtpPresets.map((p) => p.name)
+        const prevPresetNames = smtpPresets.map((p) => t(p.nameKey))
         const shouldUpdateName = !prev.name || prevPresetNames.includes(prev.name)
-        return { ...prev, host: preset.host, port: String(preset.port), secure: preset.secure, name: shouldUpdateName ? preset.name : prev.name }
+        return { ...prev, host: preset.host, port: String(preset.port), secure: preset.secure, name: shouldUpdateName ? t(preset.nameKey) : prev.name }
       })
     }
     setErrors({})

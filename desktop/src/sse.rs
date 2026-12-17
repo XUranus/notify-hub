@@ -1,7 +1,7 @@
 use crate::api::{ApiClient, PushMessage};
 use crate::config::AppConfig;
 use crate::messages::MessageStore;
-use crate::notify::show_notification;
+use crate::notify::show_connection_status;
 use crate::poll::{PollState, NotificationDebounce, ReconnectState, process_message, lock_mutex};
 use notifyhub_common::constants::{CONNECT_TIMEOUT_SECS, SSE_TIMEOUT_SECS};
 use std::sync::{Arc, Mutex};
@@ -61,7 +61,7 @@ pub fn start_sse(
                         log::error!("[sse] Connection failed: {}", e);
                         let mut s = lock_mutex(&state);
                         if s.was_connected {
-                            show_notification("NotifyHub", "Connection lost");
+                            show_connection_status(false);
                             s.was_connected = false;
                         }
                         s.error = Some(format!("SSE: {}", e));
@@ -94,12 +94,13 @@ pub fn start_sse(
                 {
                     let mut s = lock_mutex(&state);
                     if s.error.is_some() {
-                        show_notification("NotifyHub", "Connection restored");
+                        show_connection_status(true);
                     }
                     s.last_poll = Some(chrono::Local::now().format("%H:%M:%S").to_string());
                     s.error = None;
                     s.was_connected = true;
                 }
+                debounce.begin_catchup();
 
                 // Read SSE stream line by line
                 let mut stream = resp.bytes_stream();
@@ -164,14 +165,11 @@ pub fn start_sse(
 
                             let mut ack_ids: Vec<String> = Vec::new();
 
-                            // Try to parse as a single message
-                            if let Ok(msg) = serde_json::from_str::<PushMessage>(data) {
-                                log::debug!("[sse] Received message via SSE: {}", msg.title);
-                                ack_ids.push(msg.id.clone());
-                                process_message(&msg, &msg_store, &debounce, auto_download, &server_url, "sse").await;
-                            }
-                            // Or as API response with messages array
-                            else if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                                let has_more = parsed.get("hasMore").and_then(|v| v.as_bool());
+                                if has_more.is_none() && debounce.is_catchup() {
+                                    debounce.end_catchup();
+                                }
                                 if let Some(messages) = parsed.get("data").and_then(|d| d.as_array()) {
                                     log::info!("[sse] Received {} message(s) via SSE", messages.len());
                                     for msg_val in messages {
@@ -180,6 +178,13 @@ pub fn start_sse(
                                             process_message(&msg, &msg_store, &debounce, auto_download, &server_url, "sse").await;
                                         }
                                     }
+                                } else if let Ok(msg) = serde_json::from_value::<PushMessage>(parsed) {
+                                    log::debug!("[sse] Received message via SSE: {}", msg.title);
+                                    ack_ids.push(msg.id.clone());
+                                    process_message(&msg, &msg_store, &debounce, auto_download, &server_url, "sse").await;
+                                }
+                                if has_more == Some(false) {
+                                    debounce.end_catchup();
                                 }
                             }
 

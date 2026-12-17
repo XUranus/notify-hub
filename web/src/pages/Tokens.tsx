@@ -32,7 +32,7 @@ function getBaseUrl() {
   return window.location.protocol + '//' + window.location.host
 }
 
-function buildExamples(token: string) {
+function buildExamples(token: string, t: (key: string) => string) {
   const base = getBaseUrl()
 
   const curlSend = `curl -X POST ${base}/api/v1/send \\
@@ -53,7 +53,7 @@ function buildExamples(token: string) {
   }
 }`
 
-  const curlStatus = `# 查询消息状态
+  const curlStatus = `# ${t('tokens.exampleStatusComment')}
 curl ${base}/api/v1/messages/550e8400-e29b-41d4-a716-446655440000 \\
   -H "Authorization: Bearer ${token}"`
 
@@ -87,7 +87,7 @@ const result = await response.json();
 console.log(result);
 // { success: true, data: { messageId: 1, status: "queued" } }`
 
-  const jsTemplate = `// 使用模板发送
+  const jsTemplate = `// ${t('tokens.exampleTemplateComment')}
 const response = await fetch("${base}/api/v1/send", {
   method: "POST",
   headers: {
@@ -125,7 +125,7 @@ print(response.json())
 
   const pyTemplate = `import requests
 
-# 使用模板发送
+# ${t('tokens.exampleTemplateComment')}
 url = "${base}/api/v1/send"
 headers = {
     "Authorization": "Bearer ${token}",
@@ -149,7 +149,7 @@ print(response.json())`
 
 function ApiExamples({ token }: { token: string }) {
   const { t } = useTranslation()
-  const ex = buildExamples(token)
+  const ex = buildExamples(token, t)
 
   return (
     <Card className="mt-6">

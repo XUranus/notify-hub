@@ -2,6 +2,7 @@
 
 mod api;
 mod config;
+mod i18n;
 mod logging;
 mod messages;
 mod notify;
@@ -365,7 +366,7 @@ struct TrayMenuItems {
     status: MenuItem<tauri::Wry>,
     unread: MenuItem<tauri::Wry>,
     toggle: MenuItem<tauri::Wry>,
-    translations: TrayTranslations,
+    translations: crate::i18n::TrayTranslations,
 }
 
 #[derive(serde::Deserialize)]
@@ -803,76 +804,6 @@ pub fn detect_desktop_env() -> String {
     }
 }
 
-/// Detect system locale for tray menu translations
-fn detect_system_locale() -> String {
-    // Check environment variables in order of priority
-    for var in &["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-        if let Ok(val) = std::env::var(var) {
-            let lang = val.split('.').next().unwrap_or(&val).to_lowercase();
-            if lang.starts_with("zh") {
-                return "zh".to_string();
-            }
-            if lang.starts_with("ja") {
-                return "ja".to_string();
-            }
-            if lang.starts_with("ko") {
-                return "ko".to_string();
-            }
-            return "en".to_string();
-        }
-    }
-    // Default to English
-    "en".to_string()
-}
-
-/// Get tray menu translations based on system locale
-fn get_tray_translations(locale: &str) -> TrayTranslations {
-    match locale {
-        "zh" => TrayTranslations {
-            connecting: "● 连接中...".to_string(),
-            no_unread: "没有未读".to_string(),
-            show_window: "显示窗口".to_string(),
-            hide_window: "隐藏窗口".to_string(),
-            reconnect: "重新连接".to_string(),
-            quit: "退出".to_string(),
-        },
-        "ja" => TrayTranslations {
-            connecting: "● 接続中...".to_string(),
-            no_unread: "未読なし".to_string(),
-            show_window: "ウィンドウを表示".to_string(),
-            hide_window: "ウィンドウを隠す".to_string(),
-            reconnect: "再接続".to_string(),
-            quit: "終了".to_string(),
-        },
-        "ko" => TrayTranslations {
-            connecting: "● 연결 중...".to_string(),
-            no_unread: "읽지 않음 없음".to_string(),
-            show_window: "창 표시".to_string(),
-            hide_window: "창 숨기기".to_string(),
-            reconnect: "재연결".to_string(),
-            quit: "종료".to_string(),
-        },
-        _ => TrayTranslations {
-            connecting: "● Connecting...".to_string(),
-            no_unread: "No unread".to_string(),
-            show_window: "Show Window".to_string(),
-            hide_window: "Hide Window".to_string(),
-            reconnect: "Reconnect".to_string(),
-            quit: "Quit".to_string(),
-        },
-    }
-}
-
-#[derive(Clone)]
-struct TrayTranslations {
-    connecting: String,
-    no_unread: String,
-    show_window: String,
-    hide_window: String,
-    reconnect: String,
-    quit: String,
-}
-
 // ── Single Instance Lock ──
 
 fn lock_path() -> std::path::PathBuf {
@@ -1276,12 +1207,8 @@ fn main() {
             }
 
             // System tray with locale-aware translations
-            let locale = if cfg.language == "auto" {
-                detect_system_locale()
-            } else {
-                cfg.language.clone()
-            };
-            let tray_i18n = get_tray_translations(&locale);
+            let locale = crate::i18n::resolve_locale(&cfg.language);
+            let tray_i18n = crate::i18n::tray_translations(&locale);
             let status_item = MenuItem::with_id(app, "status", &tray_i18n.connecting, false, None::<&str>)?;
             let unread_item = MenuItem::with_id(app, "unread", &tray_i18n.no_unread, false, None::<&str>)?;
             let separator1 = PredefinedMenuItem::separator(app)?;

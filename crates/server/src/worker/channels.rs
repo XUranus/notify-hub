@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn truncates_oversized_body_at_a_char_boundary() {
         let mut data = sample_data(0);
-        data.insert("body".into(), "通".repeat(FCM_DATA_LIMIT_BYTES));
+        data.insert("body".into(), "\u{901a}".repeat(FCM_DATA_LIMIT_BYTES));
         assert!(fit_fcm_data(&mut data));
         assert!(fcm_data_size(&data) <= FCM_DATA_LIMIT_BYTES);
         let body = data.get("body").unwrap();

@@ -469,10 +469,10 @@ mod tests {
     #[test]
     fn mask_config_handles_unicode_and_nested_secrets() {
         let masked = mask_config(serde_json::json!({
-            "password": "密码密码123",
+            "password": "\u{5bc6}\u{7801}\u{5bc6}\u{7801}123",
             "nested": { "apiKey": "abcdef123456", "host": "smtp.example.com" }
         }));
-        assert_eq!(masked["password"], "密码密码****");
+        assert_eq!(masked["password"], "\u{5bc6}\u{7801}\u{5bc6}\u{7801}****");
         assert_eq!(masked["nested"]["apiKey"], "abcd****");
         assert_eq!(masked["nested"]["host"], "smtp.example.com");
     }

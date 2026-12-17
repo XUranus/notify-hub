@@ -242,8 +242,8 @@ export function ComposeModal({ app }: Props) {
     const name = c.deviceName || c.name || c.uuid.substring(0, 8)
     const osName = getOsDisplayName(c)
     const online = isClientOnline(c)
-    const status = online ? '' : ' (离线)'
-    return `${name}（${osName}）${status}`
+    const status = online ? '' : ` (${T.offlineStatus})`
+    return `${name} (${osName})${status}`
   }
 
   return (

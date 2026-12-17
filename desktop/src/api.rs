@@ -293,7 +293,7 @@ impl ApiClient {
     /// If status_code is 401, the JWT has expired.
     pub async fn poll_with_status(&self, uuid: &str) -> Result<(u16, Vec<PushMessage>), String> {
         debug!("[api] Polling: uuid={}", uuid);
-        let url = format!("{}/api/user/push/poll?uuid={}", self.base_url, uuid);
+        let url = format!("{}/api/user/push/poll?uuid={}&limit={}", self.base_url, uuid, crate::poll::POLL_PAGE_LIMIT);
 
         let resp = self
             .client

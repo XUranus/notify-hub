@@ -9,11 +9,11 @@ import {
 
 interface SmtpPreset {
   id: string
-  name: string
+  nameKey: string
   host: string
   port: number
   secure: boolean
-  description: string
+  descriptionKey: string
 }
 
 interface FormData {
@@ -133,7 +133,7 @@ export function ChannelFormDialog({
                           : 'border-input bg-background hover:border-primary/50 hover:bg-accent'
                       }`}
                     >
-                      <div className="font-semibold text-xs">{preset.name}</div>
+                      <div className="font-semibold text-xs">{t(preset.nameKey)}</div>
                       {preset.id !== 'custom' && (
                         <div className="text-[10px] text-muted-foreground mt-0.5 truncate">{preset.host}</div>
                       )}
@@ -142,7 +142,7 @@ export function ChannelFormDialog({
                 </div>
                 {selectedPreset !== 'custom' && (
                   <p className="text-xs text-muted-foreground">
-                    {smtpPresets.find((p) => p.id === selectedPreset)?.description}
+                    {t(smtpPresets.find((p) => p.id === selectedPreset)?.descriptionKey || '')}
                   </p>
                 )}
               </div>

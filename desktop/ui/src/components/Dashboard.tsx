@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback, useEffect, useMemo, startTransition } from 'react'
+import React, { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, startTransition } from 'react'
 import { api } from '../lib/tauri'
 import type { Message, TopicGroup } from '../hooks/useApp'
 import { renderMarkdown, renderJsonSyntax, sanitizeHtml } from '../lib/render'
@@ -47,6 +47,7 @@ function renderBodyCached(m: Message): { bodyHtml: string; bodyClass: string } {
 // Keyed by message identity + font scale so re-entering card view with a
 // warm cache skips the skeleton measurement phase entirely.
 const cardHeightCache = new Map<string, number>()
+const CARD_HEIGHT_CACHE_LIMIT = 20000
 function cardHeightKey(m: Message, fontScale: number): string {
   return `${m.id}|${m.body?.length || 0}|${m.format}|${fontScale.toFixed(2)}`
 }
@@ -55,7 +56,7 @@ function getCachedCardHeight(m: Message, fontScale: number): number | undefined 
 }
 function setCachedCardHeight(m: Message, fontScale: number, h: number): void {
   const key = cardHeightKey(m, fontScale)
-  if (cardHeightCache.size >= 4000 && !cardHeightCache.has(key)) {
+  if (cardHeightCache.size >= CARD_HEIGHT_CACHE_LIMIT && !cardHeightCache.has(key)) {
     cardHeightCache.delete(cardHeightCache.keys().next().value!)
   }
   cardHeightCache.set(key, h)
@@ -371,22 +372,53 @@ const MessageFullCard = React.memo(function MessageFullCard({ m, isSelectMode, i
     && prev.T === next.T && prev.onMarkRead === next.onMarkRead
 })
 
+const CardSlot = React.memo(function CardSlot({ m, top, isSelectMode, isSelected, isNew, T, formatRelativeTime, parseTags, parseAttachment, onMarkRead, onMeasure }: {
+  m: Message; top: number; isSelectMode: boolean; isSelected: boolean; isNew: boolean
+  T: any; formatRelativeTime: (d: string) => string
+  parseTags: (m: Message) => string[]; parseAttachment: (m: Message) => any
+  onMarkRead: (id: string) => void; onMeasure: (id: string, height: number) => void
+}) {
+  const elRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = elRef.current
+    if (!el) return
+    const report = () => {
+      const height = el.getBoundingClientRect().height
+      if (height > 0) onMeasure(m.id, height)
+    }
+    report()
+    const observer = new ResizeObserver(report)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [m.id, onMeasure])
+
+  return (
+    <div ref={elRef} data-card-id={m.id} style={{ position: 'absolute', top, left: 0, right: 0 }}>
+      <MessageFullCard
+        m={m}
+        isSelectMode={isSelectMode}
+        isSelected={isSelected}
+        isNew={isNew}
+        T={T}
+        formatRelativeTime={formatRelativeTime}
+        parseTags={parseTags}
+        parseAttachment={parseAttachment}
+        onMarkRead={onMarkRead}
+      />
+    </div>
+  )
+})
+
 const CARD_EST_HEIGHT = 150  // initial estimate for card height before measurement
-const MEASURE_CHUNK = 25  // hidden cards mounted per frame during the measurement phase
 
 export function Dashboard({ app }: Props) {
-  const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, MSG_HEIGHT, TOPIC_CARD_HEIGHT, fontScale, newMsgIds } = app
+  const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, MSG_HEIGHT, fontScale, newMsgIds } = app
 
   const [scrollTop, setScrollTop] = useState(0)
   const [cardScrollTop, setCardScrollTop] = useState(0)
   const scrollTopRef = useRef(0)
   const rafRef = useRef<number>(0)
   const [cardHeights, setCardHeights] = useState<Record<string, number>>({})
-  const [cardsMeasured, setCardsMeasured] = useState(false)
-  const [measureQueue, setMeasureQueue] = useState<string[]>([])
-  const [measureRendered, setMeasureRendered] = useState(0)
-  const pendingHeightsRef = useRef<Record<string, number>>({})
-  const prevFontScaleRef = useRef(fontScale)
   const [containerHeight, setContainerHeight] = useState(600)
   const [showScrollTop, setShowScrollTop] = useState(false)
   const [viewVisible, setViewVisible] = useState(true)
@@ -420,18 +452,34 @@ export function Dashboard({ app }: Props) {
     return map
   }, [displayMessages])
 
+  const msgByIdRef = useRef(msgById)
+  const fontScaleRef = useRef(fontScale)
+  useEffect(() => { msgByIdRef.current = msgById }, [msgById])
+  useEffect(() => {
+    if (fontScaleRef.current !== fontScale) {
+      fontScaleRef.current = fontScale
+      setCardHeights({})
+    }
+  }, [fontScale])
+
+  const recordCardHeight = useCallback((id: string, height: number) => {
+    if (!(height > 0)) return
+    const m = msgByIdRef.current.get(id)
+    if (m) setCachedCardHeight(m, fontScaleRef.current, height)
+    setCardHeights(prev => {
+      if (prev[id] != null && Math.abs(prev[id] - height) <= 0.5) return prev
+      return { ...prev, [id]: height }
+    })
+  }, [])
+
   const isEmpty = app.viewMode === 'topics' && !app.topicDetailKey
     ? topicGroups.length === 0
     : displayMessages.length === 0
 
-  // Slot heights scale with the font-size setting: the cards' text is rem,
+  // Slot height scales with the font-size setting: the cards' text is rem,
   // so a fixed-px slot overlaps its neighbour at any setting above the base.
   const msgSlot = MSG_HEIGHT * fontScale
-  const topicSlot = TOPIC_CARD_HEIGHT * fontScale
-
-  const viewportHeight = app.viewMode === 'topics' && !app.topicDetailKey
-    ? topicGroups.length * topicSlot
-    : displayMessages.length * msgSlot
+  const viewportHeight = displayMessages.length * msgSlot
 
   // ── Scroll handler for virtual scrolling (rAF-throttled) ──
   const handleScroll = useCallback(() => {
@@ -453,25 +501,22 @@ export function Dashboard({ app }: Props) {
     return () => { el.removeEventListener('scroll', handleScroll); if (rafRef.current) cancelAnimationFrame(rafRef.current) }
   }, [handleScroll])
 
-  // Compute visible range for virtual scrolling
-  const itemHeight = (app.viewMode === 'topics' && !app.topicDetailKey) ? topicSlot : msgSlot
-  const startIndex = Math.max(0, Math.floor(scrollTop / itemHeight) - 5)
+  // Compute visible range for message-list virtual scrolling
+  const startIndex = Math.max(0, Math.floor(scrollTop / msgSlot) - 5)
   const endIndex = Math.min(
-    (app.viewMode === 'topics' && !app.topicDetailKey ? topicGroups.length : displayMessages.length),
-    Math.ceil((scrollTop + containerHeight) / itemHeight) + 5
+    displayMessages.length,
+    Math.ceil((scrollTop + containerHeight) / msgSlot) + 5
   )
 
-  // ── Card view virtual scrolling (dynamic height) ──
+  // ── Card view virtual scrolling (dynamic heights, only visible cards render) ──
   const isCardsView = app.viewMode === 'cards'
 
-  // Update container height on resize
   useEffect(() => {
-    if (!isCardsView) return
     const update = () => { if (listRef.current) setContainerHeight(listRef.current.clientHeight) }
     update()
     window.addEventListener('resize', update)
     return () => window.removeEventListener('resize', update)
-  }, [isCardsView])
+  }, [app.viewMode])
 
   // Card scroll handler (rAF-throttled)
   const handleCardScroll = useCallback(() => {
@@ -487,138 +532,53 @@ export function Dashboard({ app }: Props) {
   }, [])
 
   useEffect(() => {
-    if (!isCardsView || !listRef.current) return
+    if (!isCardsView) return
     const el = listRef.current
+    if (!el) return
+    setCardScrollTop(el.scrollTop)
     el.addEventListener('scroll', handleCardScroll, { passive: true })
     return () => { el.removeEventListener('scroll', handleCardScroll); if (rafRef.current) cancelAnimationFrame(rafRef.current) }
   }, [isCardsView, handleCardScroll])
 
-  // Record measured heights into a ref; a single state update is flushed
-  // when the chunk queue drains (see the driver below).
-  const measureCard = useCallback((id: string, el: HTMLDivElement | null) => {
-    if (!el) return
-    pendingHeightsRef.current[id] = el.getBoundingClientRect().height
-  }, [])
-
-  // Seed card heights from the cache and queue only what still needs
-  // measuring. A fully cached re-entry skips the skeleton phase entirely.
-  useEffect(() => {
-    if (!isCardsView) {
-      setCardsMeasured(false)
-      setCardHeights({})
-      setMeasureQueue([])
-      setMeasureRendered(0)
-      pendingHeightsRef.current = {}
-      return
+  const cardMetrics = useMemo(() => {
+    if (!isCardsView) return { offsets: [] as number[], heights: [] as number[], totalHeight: 0 }
+    const offsets = new Array<number>(displayMessages.length)
+    const heights = new Array<number>(displayMessages.length)
+    let total = 0
+    for (let i = 0; i < displayMessages.length; i++) {
+      const m = displayMessages[i]
+      offsets[i] = total
+      const h = cardHeights[m.id] ?? getCachedCardHeight(m, fontScale) ?? CARD_EST_HEIGHT
+      heights[i] = h
+      total += h
     }
-    const fontChanged = prevFontScaleRef.current !== fontScale
-    if (fontChanged) {
-      prevFontScaleRef.current = fontScale
-      setCardsMeasured(false)
-      pendingHeightsRef.current = {}
-    }
-    const queue: string[] = []
-    for (const m of displayMessages) {
-      if (getCachedCardHeight(m, fontScale) == null) queue.push(m.id)
-    }
-    setMeasureQueue(queue)
-    // the queue is rebuilt from scratch, so the window index restarts too
-    setMeasureRendered(0)
-    setCardHeights(prev => {
-      const base = fontChanged ? {} : prev
-      const merged: Record<string, number> = {}
-      for (const m of displayMessages) {
-        const h = base[m.id] ?? getCachedCardHeight(m, fontScale)
-        if (h != null) merged[m.id] = h
-      }
-      const baseLen = Object.keys(base).length
-      if (baseLen === Object.keys(merged).length) {
-        let same = true
-        for (const id in merged) { if (base[id] !== merged[id]) { same = false; break } }
-        if (same) return prev
-      }
-      return merged
-    })
-    // Only drop back to skeletons when entering the view with uncached
-    // messages; messages arriving later are measured in the background.
-    if (queue.length === 0) setCardsMeasured(true)
-  }, [isCardsView, displayMessages, fontScale])
-
-  // Chunked measurement driver: mount a window of hidden cards per frame
-  // and collect heights through the ref callbacks. The old approach
-  // mounted every card in a single commit, freezing the UI for ~1s on
-  // long lists; this keeps each frame small so the skeleton screen (and
-  // the rest of the UI) stays responsive.
-  useEffect(() => {
-    if (!isCardsView) return
-    if (measureRendered < measureQueue.length) {
-      const raf = requestAnimationFrame(() => {
-        setMeasureRendered(n => Math.min(n + MEASURE_CHUNK, measureQueue.length))
-      })
-      return () => cancelAnimationFrame(raf)
-    }
-    if (measureQueue.length === 0) return
-    const pending = pendingHeightsRef.current
-    pendingHeightsRef.current = {}
-    for (const id in pending) {
-      const m = msgById.get(id)
-      if (m) setCachedCardHeight(m, fontScale, pending[id])
-    }
-    if (Object.keys(pending).length > 0) {
-      setCardHeights(prev => {
-        let changed = false
-        const next = { ...prev }
-        for (const id in pending) {
-          if (next[id] !== pending[id]) { next[id] = pending[id]; changed = true }
-        }
-        return changed ? next : prev
-      })
-    }
-    startTransition(() => setCardsMeasured(true))
-  }, [isCardsView, measureQueue, measureRendered, fontScale, msgById])
-
-  // Card virtual scroll: compute visible range with dynamic heights
-  const cardTotalHeight = useMemo(() => {
-    if (!isCardsView) return 0
-    return displayMessages.reduce((sum: number, m: Message) => sum + (cardHeights[m.id] || CARD_EST_HEIGHT), 0)
-  }, [isCardsView, displayMessages, cardHeights])
+    return { offsets, heights, totalHeight: total }
+  }, [isCardsView, displayMessages, cardHeights, fontScale])
 
   const cardVirtualRange = useMemo(() => {
-    if (!isCardsView) return { startIndex: 0, endIndex: 0, offsetY: 0 }
-    const BUFFER = 5
-    if (!cardsMeasured) {
-      return { startIndex: 0, endIndex: displayMessages.length, offsetY: 0 }
+    if (!isCardsView || displayMessages.length === 0) return { startIndex: 0, endIndex: 0 }
+    const { offsets, heights } = cardMetrics
+    const count = displayMessages.length
+    const viewport = Math.max(containerHeight, 1)
+    const overscan = 6
+    const top = cardScrollTop - viewport * 0.5
+    const bottom = cardScrollTop + viewport * 1.5
+    let lo = 0, hi = count
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (offsets[mid] + heights[mid] <= top) lo = mid + 1
+      else hi = mid
     }
-    let cumH = 0
-    let start = 0
-    for (let i = 0; i < displayMessages.length; i++) {
-      const h = cardHeights[displayMessages[i].id] || CARD_EST_HEIGHT
-      if (cumH + h > cardScrollTop - containerHeight * 0.5) { start = i; break }
-      cumH += h
-      if (i === displayMessages.length - 1) start = i
+    const startIndex = Math.max(0, lo - overscan)
+    lo = 0; hi = count
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (offsets[mid] < bottom) lo = mid + 1
+      else hi = mid
     }
-    const visStart = Math.max(0, start - BUFFER)
-    let visEnd = visStart
-    let y = 0
-    for (let i = 0; i < visStart; i++) y += cardHeights[displayMessages[i].id] || CARD_EST_HEIGHT
-    for (let i = visStart; i < displayMessages.length; i++) {
-      y += cardHeights[displayMessages[i].id] || CARD_EST_HEIGHT
-      visEnd = i + 1
-      if (y > cardScrollTop + containerHeight + containerHeight * 0.5) break
-    }
-    return { startIndex: visStart, endIndex: Math.min(visEnd, displayMessages.length), offsetY: 0 }
-  }, [isCardsView, cardsMeasured, displayMessages, cardScrollTop, containerHeight, cardHeights])
-
-  const cardOffsets = useMemo(() => {
-    if (!isCardsView || !cardsMeasured) return []
-    const offsets: number[] = []
-    let sum = 0
-    for (const m of displayMessages) {
-      offsets.push(sum)
-      sum += cardHeights[m.id] || CARD_EST_HEIGHT
-    }
-    return offsets
-  }, [isCardsView, cardsMeasured, displayMessages, cardHeights])
+    const endIndex = Math.min(count, Math.max(lo + overscan, startIndex + 1))
+    return { startIndex, endIndex }
+  }, [isCardsView, displayMessages.length, cardMetrics, cardScrollTop, containerHeight])
 
   // ── View transition: fade out → switch → fade in ──
   useEffect(() => {
@@ -629,29 +589,6 @@ export function Dashboard({ app }: Props) {
       return () => clearTimeout(t)
     }
   }, [app.viewMode])
-
-  // Phase 2: ResizeObserver to re-measure cards when images load asynchronously
-  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
-
-  useEffect(() => {
-    if (!cardsMeasured || !isCardsView) return
-    const observer = new ResizeObserver(entries => {
-      for (const entry of entries) {
-        const id = (entry.target as HTMLElement).dataset.cardId
-        if (!id) continue
-        const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height
-        const m = msgById.get(id)
-        if (m) setCachedCardHeight(m, fontScale, h)
-        setCardHeights(prev => {
-          if (prev[id] === h) return prev
-          return { ...prev, [id]: h }
-        })
-      }
-    })
-    // Observe all currently rendered card wrappers
-    cardRefs.current.forEach(el => { if (el) observer.observe(el) })
-    return () => observer.disconnect()
-  }, [cardsMeasured, isCardsView, cardVirtualRange.startIndex, cardVirtualRange.endIndex, fontScale, msgById])
 
   // ── Click handler with event delegation ──
   const handleViewportClick = useCallback(async (e: React.MouseEvent) => {
@@ -867,96 +804,46 @@ export function Dashboard({ app }: Props) {
 
           <div className="msg-scroll" id="msgListBody" ref={listRef} onClick={handleViewportClick}>
             {app.viewMode === 'cards' ? (
-              // Card view - virtual scroll with dynamic heights
               isEmpty ? (
                 <EmptyState searchQuery={app.searchQuery} T={T} />
-              ) : <>
-                {/* Skeletons while the first measurement pass runs */}
-                {!cardsMeasured && (
-                  <div className="cards-measuring" style={{ position: 'relative' }}>
-                    {Array.from({ length: Math.min(displayMessages.length, 15) }, (_, i) => (
-                      <div key={`skel-${i}`} className="skeleton-card">
-                        <div className="skeleton-header">
-                          <div className="skeleton-avatar" />
-                          <div className="skeleton-title-area">
-                            <div className="skeleton-title" />
-                            <div className="skeleton-meta" />
-                          </div>
-                        </div>
-                        <div className="skeleton-body" />
-                        <div className="skeleton-body-short" />
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {/* Hidden measurement window: a chunk of cards per frame,
-                    heights collected via ref callbacks (see measureCard) */}
-                {measureRendered < measureQueue.length && (
-                  <div className="cards-measuring-hidden" style={{ position: 'absolute', top: 0, left: 0, right: 0, visibility: 'hidden', pointerEvents: 'none' }}>
-                    {measureQueue.slice(measureRendered, measureRendered + MEASURE_CHUNK).map((id: string) => {
-                      const m = msgById.get(id)
-                      return m ? (
-                        <div key={id} ref={el => measureCard(id, el)} style={{ position: 'relative' }}>
-                          <MessageFullCard
-                            m={m}
-                            isSelectMode={false}
-                            isSelected={false}
-                            isNew={false}
-                            T={T}
-                            formatRelativeTime={formatRelativeTime}
-                            parseTags={parseTags}
-                            parseAttachment={parseAttachment}
-                            onMarkRead={app.markAsRead}
-                          />
-                        </div>
-                      ) : null
-                    })}
-                  </div>
-                )}
-                {/* Phase 2: visible cards only */}
-                {cardsMeasured && (
-                  <div className="cards-container" style={{ position: 'relative', height: cardTotalHeight }}>
-                    {displayMessages.slice(cardVirtualRange.startIndex, cardVirtualRange.endIndex).map((m: Message, i: number) => {
-                      const top = cardOffsets[cardVirtualRange.startIndex + i] || 0
-                      return (
-                        <div
-                          key={m.id}
-                          data-card-id={m.id}
-                          ref={el => {
-                            if (el) cardRefs.current.set(m.id, el); else cardRefs.current.delete(m.id)
-                          }}
-                          style={{ position: 'absolute', top, left: 0, right: 0 }}
-                        >
-                          <MessageFullCard
-                            m={m}
-                            isSelectMode={app.selectMode}
-                            isSelected={app.selectedIds.has(m.id)}
-                            isNew={newMsgIds.has(m.id)}
-                            T={T}
-                            formatRelativeTime={formatRelativeTime}
-                            parseTags={parseTags}
-                            parseAttachment={parseAttachment}
-                            onMarkRead={app.markAsRead}
-                          />
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </>
+              ) : (
+                <div className="cards-container" style={{ position: 'relative', height: cardMetrics.totalHeight }}>
+                  {displayMessages.slice(cardVirtualRange.startIndex, cardVirtualRange.endIndex).map((m: Message, i: number) => {
+                    const index = cardVirtualRange.startIndex + i
+                    return (
+                      <CardSlot
+                        key={m.id}
+                        m={m}
+                        top={cardMetrics.offsets[index] || 0}
+                        isSelectMode={app.selectMode}
+                        isSelected={app.selectedIds.has(m.id)}
+                        isNew={newMsgIds.has(m.id)}
+                        T={T}
+                        formatRelativeTime={formatRelativeTime}
+                        parseTags={parseTags}
+                        parseAttachment={parseAttachment}
+                        onMarkRead={app.markAsRead}
+                        onMeasure={recordCardHeight}
+                      />
+                    )
+                  })}
+                </div>
+              )
+            ) : app.viewMode === 'topics' && !app.topicDetailKey ? (
+              isEmpty ? (
+                <EmptyState searchQuery={app.searchQuery} T={T} />
+              ) : (
+                <div className="topic-list">
+                  {topicGroups.map((group: TopicGroup) => (
+                    <TopicCard key={group.key} group={group} T={T} formatRelativeTime={formatRelativeTime} onDelete={setDeleteTopicTarget} />
+                  ))}
+                </div>
+              )
             ) : (
               <div className="msg-viewport" id="msgViewport" ref={viewportRef} style={{ height: isEmpty ? 'auto' : viewportHeight }}>
                 {isEmpty ? (
                   <EmptyState searchQuery={app.searchQuery} T={T} />
-                ) : app.viewMode === 'topics' && !app.topicDetailKey ? (
-                  // Topic list view with virtual scrolling
-                  topicGroups.slice(startIndex, endIndex).map((group: TopicGroup, i: number) => (
-                    <div key={group.key} style={{ position: 'absolute', top: (startIndex + i) * topicSlot, left: 0, right: 0, height: topicSlot }}>
-                      <TopicCard group={group} T={T} formatRelativeTime={formatRelativeTime} onDelete={setDeleteTopicTarget} />
-                    </div>
-                  ))
                 ) : (
-                  // Message list view (or topic detail) with virtual scrolling
                   displayMessages.slice(startIndex, endIndex).map((m: Message, i: number) => (
                     <div key={m.id} style={{ position: 'absolute', top: (startIndex + i) * msgSlot, left: 0, right: 0, height: msgSlot }}>
                       <MessageCard

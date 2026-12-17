@@ -330,6 +330,16 @@ fn is_dnd_active() -> bool {
     }
 }
 
+pub fn show_connection_status(restored: bool) {
+    let locale = crate::i18n::current_locale();
+    let body = if restored {
+        crate::i18n::connection_restored(&locale)
+    } else {
+        crate::i18n::connection_lost(&locale)
+    };
+    show_notification("NotifyHub", body);
+}
+
 pub fn show_notification(title: &str, body: &str) {
     if is_dnd_active() {
         debug!("[notify] DND active, skipping notification: {}", title);
