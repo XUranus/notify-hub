@@ -81,36 +81,51 @@ async fn reclaim_stuck_sending(pool: &SqlitePool, older_than_secs: i64) {
     }
 }
 
-/// Process a batch of queued messages. Returns count of processed messages.
+/// Claim and process up to one full batch. Each row is claimed just before its own send rather
+/// than all 100 at once: a slow batch can no longer let the oldest rows exceed the 300s lease
+/// while earlier rows are still being delivered, which previously allowed duplicate sends.
 async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushState) -> anyhow::Result<usize> {
-    let now = chrono::Utc::now().timestamp();
+    type ClaimedMessage = (
+        String,          // id
+        String,          // channel_type
+        Option<String>,  // channel_id
+        String,          // to_address
+        Option<String>,  // subject
+        Option<String>,  // body
+        Option<String>,  // template_vars
+        Option<String>,  // tags
+        Option<String>,  // url
+        Option<String>,  // attachment
+        String,          // format
+        Option<i64>,     // user_id
+        Option<String>,  // topic_id
+        String,          // level
+        i64,             // priority
+        i64,             // created_at
+    );
 
-    // Atomically claim a batch of messages using UPDATE...RETURNING
-    // (id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url,
-    //  attachment, format, user_id, topic_id, level, priority, created_at)
-    // claimed_at records when the claim happened so an orphaned 'sending' row can be found
-    // and reclaimed later (see reclaim_stuck_sending).
-    let messages: Vec<(String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<i64>, Option<String>, String, i64, i64)> = sqlx::query_as(
-        r#"UPDATE messages SET status = 'sending', claimed_at = ?
-           WHERE id IN (
-             SELECT id FROM messages
-             WHERE ((status = 'queued' AND (scheduled_at IS NULL OR scheduled_at <= ?))
-                OR (status = 'failed' AND retry_count < max_retries AND next_retry_at <= ?))
-             ORDER BY priority DESC, created_at ASC
-             LIMIT ?
-           )
-           RETURNING id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url, attachment, format, user_id, topic_id, level, priority, created_at"#
-    )
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .bind(WORKER_BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
+    let mut count = 0usize;
+    for _ in 0..WORKER_BATCH_SIZE {
+        let now = chrono::Utc::now().timestamp();
+        let message: Option<ClaimedMessage> = sqlx::query_as(
+            r#"UPDATE messages SET status = 'sending', claimed_at = ?
+               WHERE id IN (
+                 SELECT id FROM messages
+                 WHERE ((status = 'queued' AND (scheduled_at IS NULL OR scheduled_at <= ?))
+                    OR (status = 'failed' AND retry_count < max_retries AND next_retry_at <= ?))
+                 ORDER BY priority DESC, created_at ASC
+                 LIMIT 1
+               )
+               RETURNING id, channel_type, channel_id, to_address, subject, body, template_vars, tags, url, attachment, format, user_id, topic_id, level, priority, created_at"#
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .fetch_optional(pool)
+        .await?;
 
-    let count = messages.len();
-
-    for msg in messages {
+        let Some(msg) = message else { break };
+        count += 1;
         let (id, channel_type_str, channel_id, to_address, subject, body, _template_vars, tags, url, attachment, format, user_id, topic_id, level, priority, created_at) = msg;
 
         let channel_type: ChannelType = channel_type_str.parse().unwrap_or(ChannelType::Push);
@@ -150,8 +165,6 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
             Ok(send_result) => {
                 if send_result.success {
                     // Materialize push delivery rows before marking the source message sent.
-                    // The old order committed 'sent' first: a crash before create_push_messages
-                    // left a terminal message with no push rows, which no retry could recover.
                     if channel_type == ChannelType::Push {
                         create_push_messages(
                             pool, push_state, config, &id, user_id_val, &to_address,
@@ -160,8 +173,9 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
                         ).await;
                     }
 
+                    let sent_now = chrono::Utc::now().timestamp();
                     sqlx::query("UPDATE messages SET status = 'sent', sent_at = ?, claimed_at = NULL WHERE id = ?")
-                        .bind(now)
+                        .bind(sent_now)
                         .bind(&id)
                         .execute(pool)
                         .await?;
@@ -406,7 +420,7 @@ async fn create_push_messages(
             "topicDescription": topic_description,
             "topicIcon": topic_icon,
         });
-        push_state.notify(client_uuid, msg).await;
+        push_state.notify(user_id, client_uuid, msg).await;
     }
 
     // Then attempt FCM for every client holding a token, including ones with a live SSE/WS

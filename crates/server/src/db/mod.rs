@@ -1,7 +1,7 @@
 pub mod migrations;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::{Connection, SqlitePool};
 use std::fs;
 use std::str::FromStr;
 
@@ -130,6 +130,114 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
         sqlx::raw_sql("ALTER TABLE messages ADD COLUMN level TEXT NOT NULL DEFAULT 'info'")
             .execute(pool)
             .await?;
+    }
+
+    // Move from the legacy global UNIQUE(idempotency_key) constraint to per-user
+    // uniqueness. Existing databases cannot drop a table constraint in place, so rebuild the
+    // table once, un-scoping any namespaced keys written by the transition period.
+    let has_legacy_global_idempotency_unique: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM pragma_index_list('messages')
+           WHERE "unique" = 1 AND origin = 'u'"#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    if has_legacy_global_idempotency_unique > 0 {
+        tracing::info!("[db] Migrating messages idempotency uniqueness to per-user...");
+        let mut conn = pool.acquire().await?;
+        // Table rebuild copies rows whose foreign keys may include legacy/orphaned values;
+        // SQLite requires foreign_keys off on this connection while recreating the table.
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await?;
+        let mut tx = conn.begin().await?;
+        let rebuild = sqlx::raw_sql(
+            r#"
+            DROP TABLE IF EXISTS messages_new;
+            CREATE TABLE messages_new (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_id INTEGER,
+                channel_type TEXT NOT NULL,
+                channel_id TEXT,
+                to_address TEXT NOT NULL,
+                subject TEXT,
+                body TEXT,
+                template_id TEXT,
+                template_vars TEXT,
+                status TEXT NOT NULL DEFAULT 'queued',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 5,
+                next_retry_at INTEGER,
+                error_message TEXT,
+                idempotency_key TEXT,
+                ip_address TEXT,
+                ip_location TEXT,
+                app TEXT,
+                topic_id TEXT,
+                scheduled_at INTEGER,
+                sent_at INTEGER,
+                created_at INTEGER NOT NULL,
+                tags TEXT DEFAULT '[]',
+                priority INTEGER NOT NULL DEFAULT 0,
+                url TEXT,
+                attachment TEXT,
+                format TEXT NOT NULL DEFAULT 'text',
+                level TEXT NOT NULL DEFAULT 'info',
+                claimed_at INTEGER,
+                FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE SET NULL,
+                FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE SET NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            );
+            INSERT INTO messages_new
+                (id, user_id, channel_type, channel_id, to_address, subject, body,
+                 template_id, template_vars, status, retry_count, max_retries,
+                 next_retry_at, error_message, idempotency_key, ip_address,
+                 ip_location, app, topic_id, scheduled_at, sent_at, created_at,
+                 tags, priority, url, attachment, format, level, claimed_at)
+            SELECT
+                id, user_id, channel_type, channel_id, to_address, subject, body,
+                template_id, template_vars, status, retry_count, max_retries,
+                next_retry_at, error_message,
+                CASE
+                    WHEN idempotency_key IS NOT NULL
+                     AND user_id IS NOT NULL
+                     AND substr(idempotency_key, 1, length(CAST(user_id AS TEXT)) + 1)
+                         = CAST(user_id AS TEXT) || char(31)
+                    THEN substr(idempotency_key, length(CAST(user_id AS TEXT)) + 2)
+                    ELSE idempotency_key
+                END,
+                ip_address, ip_location, app, topic_id, scheduled_at, sent_at,
+                created_at, tags, priority, url, attachment, format, level, claimed_at
+            FROM messages;
+            DROP TABLE messages;
+            ALTER TABLE messages_new RENAME TO messages;
+            CREATE INDEX idx_messages_status ON messages (status);
+            CREATE INDEX idx_messages_created ON messages (created_at);
+            CREATE INDEX idx_messages_next_retry ON messages (next_retry_at);
+            CREATE INDEX idx_messages_user_id ON messages (user_id);
+            CREATE INDEX idx_messages_user_id_status ON messages (user_id, status);
+            CREATE INDEX idx_messages_user_id_created ON messages (user_id, created_at);
+            CREATE INDEX idx_messages_channel_type_status ON messages (channel_type, status);
+            CREATE INDEX idx_messages_topic_id ON messages (topic_id);
+            CREATE INDEX idx_messages_user_id_topic ON messages (user_id, topic_id);
+            CREATE UNIQUE INDEX idx_messages_user_idempotency
+                ON messages (user_id, idempotency_key)
+                WHERE idempotency_key IS NOT NULL;
+            "#,
+        )
+        .execute(&mut *tx)
+        .await;
+        let result: anyhow::Result<()> = match rebuild {
+            Ok(_) => tx.commit().await.map_err(anyhow::Error::from),
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(anyhow::Error::from(e))
+            }
+        };
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await?;
+        result?;
     }
 
     // One push row per (source message, client). A worker that crashed after inserting rows but

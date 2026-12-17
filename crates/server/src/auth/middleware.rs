@@ -109,6 +109,8 @@ pub struct DualAuth {
     pub claims: Claims,
     pub is_api_token: bool,
     pub scopes: Option<Vec<String>>,
+    token_id: Option<i64>,
+    rate_limit: Option<u32>,
 }
 
 impl DualAuth {
@@ -120,6 +122,23 @@ impl DualAuth {
         self.scopes
             .as_ref()
             .is_some_and(|scopes| scopes.iter().any(|s| s.eq_ignore_ascii_case(channel)))
+    }
+
+    /// Charge additional requests against an API token's per-minute budget. A batch send is
+    /// one HTTP request but can enqueue many messages, so it must account for the whole payload.
+    pub fn reserve_additional_requests(&self, additional: usize) -> Result<(), AppError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let (Some(token_id), Some(limit)) = (self.token_id, self.rate_limit) else {
+            return Ok(());
+        };
+        if !token_rate_limit_allows(token_id, limit, additional) {
+            return Err(AppError::TooManyRequests(format!(
+                "API token rate limit exceeded ({limit}/min)"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -162,8 +181,11 @@ fn ip_allowed(entries: &[String], ip: IpAddr) -> bool {
 
 static TOKEN_RATE_LIMITS: Mutex<Option<HashMap<i64, VecDeque<Instant>>>> = Mutex::new(None);
 
-fn token_rate_limit_allows(token_id: i64, limit: u32) -> bool {
+fn token_rate_limit_allows(token_id: i64, limit: u32, count: usize) -> bool {
     if limit == 0 {
+        return true;
+    }
+    if count == 0 {
         return true;
     }
     let mut guard = TOKEN_RATE_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -177,10 +199,12 @@ fn token_rate_limit_allows(token_id: i64, limit: u32) -> bool {
     {
         entries.pop_front();
     }
-    if entries.len() >= limit as usize {
+    if entries.len().saturating_add(count) > limit as usize {
         return false;
     }
-    entries.push_back(now);
+    for _ in 0..count {
+        entries.push_back(now);
+    }
     true
 }
 
@@ -203,6 +227,8 @@ where
                             claims,
                             is_api_token: false,
                             scopes: None,
+                            token_id: None,
+                            rate_limit: None,
                         });
                     }
                 }
@@ -260,7 +286,7 @@ where
         }
 
         let rate_limit = rate_limit.clamp(0, u32::MAX as i64) as u32;
-        if !token_rate_limit_allows(token_id, rate_limit) {
+        if !token_rate_limit_allows(token_id, rate_limit, 1) {
             return Err(AppError::TooManyRequests(format!(
                 "API token rate limit exceeded ({rate_limit}/min)"
             )));
@@ -285,6 +311,8 @@ where
             claims,
             is_api_token: true,
             scopes: Some(scopes),
+            token_id: Some(token_id),
+            rate_limit: Some(rate_limit),
         })
     }
 }

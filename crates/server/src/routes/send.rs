@@ -4,7 +4,6 @@ use axum::extract::{ConnectInfo, State};
 use axum::routing::post;
 use axum::{Json, Router};
 
-use notifyhub_common::constants::{scope_idempotency_key};
 use notifyhub_common::error::AppError;
 use notifyhub_common::schemas::{SendMessageRequest, SendBatchRequest};
 use notifyhub_common::types::ApiResponse;
@@ -45,19 +44,13 @@ async fn send_message(
         return Err(AppError::BadRequest("body, template, or attachment is required".into()));
     }
 
-    // Check idempotency. The database constraint on idempotency_key is global, so new keys
-    // are stored namespaced by user; also match legacy raw keys for this user.
-    let scoped_idempotency_key = req
-        .idempotency_key
-        .as_ref()
-        .map(|key| scope_idempotency_key(user_id, key));
-    if let (Some(ref raw_key), Some(ref scoped_key)) = (&req.idempotency_key, &scoped_idempotency_key) {
+    // Check idempotency. Uniqueness is enforced per (user, key) by the database index.
+    if let Some(ref key) = req.idempotency_key {
         let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, status FROM messages WHERE user_id = ? AND (idempotency_key = ? OR idempotency_key = ?)",
+            "SELECT id, status FROM messages WHERE user_id = ? AND idempotency_key = ?",
         )
         .bind(user_id)
-        .bind(raw_key)
-        .bind(scoped_key)
+        .bind(key)
         .fetch_optional(&state.pool)
         .await?;
 
@@ -150,7 +143,7 @@ async fn send_message(
     .bind(&subject)
     .bind(&body_str)
     .bind(if effective_scheduled.is_some() { "queued" } else { "queued" })
-    .bind(&scoped_idempotency_key)
+    .bind(&req.idempotency_key)
     .bind(&sender_ip)
     .bind(&ip_location)
     .bind(&topic_id)
@@ -173,13 +166,12 @@ async fn send_message(
             // Two concurrent requests raced past the SELECT above and collided on the
             // idempotency key. The constraint decided who inserted; return the winner's row
             // so both callers observe the same message id.
-            if let (Some(ref raw_key), Some(ref scoped_key)) = (&req.idempotency_key, &scoped_idempotency_key) {
+            if let Some(ref key) = req.idempotency_key {
                 let existing: Option<(String, String)> = sqlx::query_as(
-                    "SELECT id, status FROM messages WHERE user_id = ? AND (idempotency_key = ? OR idempotency_key = ?)",
+                    "SELECT id, status FROM messages WHERE user_id = ? AND idempotency_key = ?",
                 )
                 .bind(user_id)
-                .bind(raw_key)
-                .bind(scoped_key)
+                .bind(key)
                 .fetch_optional(&state.pool)
                 .await?;
                 if let Some((existing_id, status)) = existing {
@@ -203,6 +195,9 @@ async fn send_batch(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<SendBatchRequest>,
 ) -> Result<Json<ApiResponse<Vec<SendResponse>>>, AppError> {
+    // The extractor charged one request for this HTTP call; charge the remaining messages so a
+    // single batch cannot bypass a token's per-minute limit.
+    auth.reserve_additional_requests(req.messages.len().saturating_sub(1))?;
     let mut results = Vec::with_capacity(req.messages.len());
     for msg in req.messages {
         match send_message(State(state.clone()), auth.clone(), ConnectInfo(addr), Json(msg)).await {

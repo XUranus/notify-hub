@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use notifyhub_common::error::AppError;
 use notifyhub_common::types::{ApiResponse, Message, PaginatedResponse};
-use notifyhub_common::constants::{unscope_idempotency_key, BodyFormat, ChannelType, MessageStatus};
+use notifyhub_common::constants::{BodyFormat, ChannelType, MessageStatus};
 
 use crate::auth::jwt::Claims;
 use crate::auth::middleware::{AuthUser, DualAuth, require_admin};
@@ -502,12 +502,6 @@ struct MessageRow {
 
 impl From<MessageRow> for Message {
     fn from(r: MessageRow) -> Self {
-        let idempotency_key = r
-            .idempotency_key
-            .map(|key| match r.user_id {
-                Some(user_id) => unscope_idempotency_key(user_id, &key),
-                None => key,
-            });
         Message {
             id: r.id,
             channel_type: r.channel_type.parse().unwrap_or(ChannelType::Push),
@@ -522,7 +516,7 @@ impl From<MessageRow> for Message {
             max_retries: r.max_retries as u32,
             next_retry_at: r.next_retry_at,
             error_message: r.error_message,
-            idempotency_key,
+            idempotency_key: r.idempotency_key,
             ip_address: r.ip_address,
             ip_location: r.ip_location,
             app: r.app,

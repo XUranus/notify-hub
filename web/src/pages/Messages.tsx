@@ -107,11 +107,26 @@ function getField(m: Message, key: keyof Message): unknown {
 
 function toCsv(messages: Message[]): string {
   const escape = (v: unknown) => {
-    const s = v == null ? '' : String(v)
-    return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s
+    let s = v == null ? '' : String(v)
+    // Neutralize spreadsheet formula injection when a cell starts with a formula trigger.
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`
+    return s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')
+      ? `"${s.replace(/"/g, '""')}"`
+      : s
   }
   const rows = messages.map((m) => EXPORT_FIELDS.map((h) => escape(getField(m, h))).join(','))
   return [EXPORT_FIELDS.join(','), ...rows].join('\n')
+}
+
+function safeHref(url: string | null | undefined): string | undefined {
+  const value = (url || '').trim()
+  if (!value) return undefined
+  try {
+    const parsed = new URL(value, window.location.origin)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? value : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function toJson(messages: Message[]): string {
@@ -890,10 +905,10 @@ export default function Messages() {
               )}
 
               {/* URL inline */}
-              {selectedMsg.url && (
+              {selectedMsg.url && safeHref(selectedMsg.url) && (
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-muted-foreground">URL:</span>
-                  <a href={selectedMsg.url} target="_blank" rel="noopener noreferrer"
+                  <a href={safeHref(selectedMsg.url)} target="_blank" rel="noopener noreferrer"
                      className="text-primary underline text-xs inline-flex items-center gap-1 hover:text-primary/80 truncate">
                     <ExternalLink className="h-3 w-3 flex-shrink-0" />
                     {selectedMsg.url}
@@ -909,8 +924,8 @@ export default function Messages() {
                     <span className="text-muted-foreground">Attachment:</span>
                     <Paperclip className="h-3 w-3 text-muted-foreground" />
                     <span className="font-medium">{att.name}</span>
-                    {att.url && (
-                      <a href={att.url} target="_blank" rel="noopener noreferrer"
+                    {att.url && safeHref(att.url) && (
+                      <a href={safeHref(att.url)} target="_blank" rel="noopener noreferrer"
                          className="text-primary underline hover:text-primary/80">Download</a>
                     )}
                     {att.data && <span className="text-muted-foreground">Base64 ({Math.ceil(att.data.length / 1024)} KB)</span>}

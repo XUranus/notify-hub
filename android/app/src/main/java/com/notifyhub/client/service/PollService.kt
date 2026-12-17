@@ -1114,9 +1114,19 @@ class PollService : Service() {
                 // Reuse the app-wide client (ApiClient.http) rather than building a fresh
                 // OkHttpClient — with its own pool and dispatcher — for every image.
                 val request = Request.Builder().url(fullUrl).build()
-                val response = ApiClient.downloadClient.newCall(request).execute()
-                if (!response.isSuccessful) return@launch
-                val bytes = response.body?.bytes() ?: return@launch
+                val bytes = try {
+                    ApiClient.downloadClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) return@launch
+                        val body = response.body ?: return@launch
+                        val contentLength = body.contentLength()
+                        if (contentLength > MAX_AUTO_DOWNLOAD_SIZE) return@launch
+                        // Read at most limit+1 bytes instead of buffering an arbitrarily large body.
+                        body.source().readByteArray(MAX_AUTO_DOWNLOAD_SIZE + 1)
+                    }
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "Auto-download read failed", e)
+                    return@launch
+                }
                 if (bytes.size > MAX_AUTO_DOWNLOAD_SIZE) return@launch
 
                 // Save to internal storage

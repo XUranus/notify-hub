@@ -184,37 +184,18 @@ export function ComposeModal({ app }: Props) {
       try {
         const cfg = await invoke('get_config')
         const serverUrl = (cfg.server.url as string).replace(/\/+$/, '')
-        const apiKey = cfg.server.jwt
-
-        // Check quota
-        const quotaResp = await fetch(serverUrl + '/api/user/upload/quota', {
-          headers: { 'Authorization': 'Bearer ' + apiKey }
+        // Upload through Rust so the JWT stays in the native process (get_config no longer
+        // exposes credentials to the WebView).
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
+        const data = await invoke('upload_attachment', {
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          data: bytes,
         })
-        const quotaData = await quotaResp.json()
-        if (!quotaData.success) throw new Error(quotaData.error || 'Failed to check quota')
-        const q = quotaData.data
-        if (q.maxFileSize != null && file.size > q.maxFileSize) {
-          throw new Error(`File too large (${fmtBytes(file.size)}), max ${fmtBytes(q.maxFileSize)}`)
-        }
-        if (q.remainingBytes != null && file.size > q.remainingBytes) {
-          throw new Error(`Not enough storage (${fmtBytes(q.remainingBytes)} left), need ${fmtBytes(file.size)}`)
-        }
-
-        // Upload via FormData
-        const formData = new FormData()
-        formData.append('file', file)
-
-        const resp = await fetch(serverUrl + '/api/user/upload', {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + apiKey },
-          body: formData
-        })
-        const data = await resp.json()
-        if (!data.success) throw new Error(data.error || 'Upload failed')
-
-        setAttachmentUrl(serverUrl + data.data.url)
+        if (!data?.url) throw new Error('Upload failed')
+        setAttachmentUrl(serverUrl + data.url)
         setAttachmentName(file.name)
-        showToast('✓ ' + (data.data.url || 'Uploaded'), 'success')
+        showToast('✓ ' + (data.url || 'Uploaded'), 'success')
       } catch (e: any) {
         showToast(`${T.error}: ${e.message || e}`, 'error')
       } finally {

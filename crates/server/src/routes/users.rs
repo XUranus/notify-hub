@@ -1,4 +1,5 @@
 use axum::extract::{Path, State};
+use rand::Rng;
 use axum::routing::get;
 use axum::{Json, Router};
 
@@ -90,7 +91,7 @@ async fn create_user(
 
     let hash = password::hash_password(&req.password)?;
     let now = chrono::Utc::now().timestamp();
-    let id: i64 = rand::random::<i64>().abs() % 80000000 + 10000000;
+    let id: i64 = rand::thread_rng().gen_range(10_000_000..90_000_000);
 
     sqlx::query(
         "INSERT INTO users (id, email, username, password, role, created_at) VALUES (?, ?, ?, ?, ?, ?)"

@@ -23,14 +23,82 @@ use tauri_plugin_autostart::{AutoLaunchManager, MacosLauncher};
 
 // ── Commands ──
 
-#[tauri::command]
-fn get_config() -> Option<AppConfig> {
-    AppConfig::load()
+/// Config shape exposed to the WebView. Credentials never cross the IPC boundary; callers
+/// only need to know whether a password/JWT is currently present.
+#[derive(serde::Serialize)]
+struct PublicServerConfig {
+    url: String,
+    username: String,
+    #[serde(rename = "hasPassword")]
+    has_password: bool,
+    #[serde(rename = "hasJwt")]
+    has_jwt: bool,
+}
+
+#[derive(serde::Serialize)]
+struct PublicAppConfig {
+    server: PublicServerConfig,
+    client: config::ClientConfig,
+    autostart: bool,
+    auto_download_images: bool,
+    connection_mode: String,
+    log_level: String,
+    log_retention_days: u32,
+    language: String,
+    dnd_until: i64,
 }
 
 #[tauri::command]
-fn save_config(cfg: AppConfig) -> Result<(), String> {
+fn get_config() -> Option<PublicAppConfig> {
+    AppConfig::load().map(|cfg| PublicAppConfig {
+        server: PublicServerConfig {
+            url: cfg.server.url,
+            username: cfg.server.username,
+            has_password: !cfg.server.password.is_empty(),
+            has_jwt: !cfg.server.jwt.is_empty(),
+        },
+        client: cfg.client,
+        autostart: cfg.autostart,
+        auto_download_images: cfg.auto_download_images,
+        connection_mode: cfg.connection_mode,
+        log_level: cfg.log_level,
+        log_retention_days: cfg.log_retention_days,
+        language: cfg.language,
+        dnd_until: cfg.dnd_until,
+    })
+}
+
+#[tauri::command]
+fn save_server_config(url: String, username: String, password: String) -> Result<(), String> {
+    let mut cfg = AppConfig::load().unwrap_or_else(AppConfig::default_with_uuid);
+    cfg.server.url = url;
+    cfg.server.username = username;
+    cfg.server.password = password;
+    cfg.server.jwt = String::new();
     cfg.save()
+}
+
+#[tauri::command]
+fn set_auto_download_images(enabled: bool) -> Result<(), String> {
+    if let Some(mut cfg) = AppConfig::load() {
+        cfg.auto_download_images = enabled;
+        cfg.save()?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn upload_attachment(
+    file_name: String,
+    mime_type: String,
+    data: Vec<u8>,
+) -> Result<serde_json::Value, String> {
+    let cfg = AppConfig::load().ok_or("No config found")?;
+    if cfg.server.jwt.is_empty() {
+        return Err("Not logged in".to_string());
+    }
+    let api = api::ApiClient::new(&cfg.server.url, &cfg.server.jwt);
+    api.upload_file(&file_name, data, &mime_type).await
 }
 
 #[tauri::command]
@@ -170,6 +238,21 @@ fn clear_messages(store: tauri::State<'_, Arc<MessageStore>>) {
 
 /// Resolve attachment URLs against the configured server and allow only http(s). Relative
 /// `/uploads/...` URLs come from the API; file:// or other schemes must never reach reqwest.
+fn is_private_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local()
+        }
+        Err(_) => false,
+    }
+}
+
 fn resolve_http_url(input: &str) -> Result<String, String> {
     let configured = AppConfig::load()
         .map(|c| c.server.url)
@@ -180,6 +263,17 @@ fn resolve_http_url(input: &str) -> Result<String, String> {
         .map_err(|e| format!("Invalid URL: {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Unsupported URL scheme (only http/https are allowed)".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URLs with embedded credentials are not allowed".to_string());
+    }
+    if let Some(host) = parsed.host_str() {
+        let same_origin = base.scheme() == parsed.scheme()
+            && base.host_str() == Some(host)
+            && base.port_or_known_default() == parsed.port_or_known_default();
+        if is_private_host(host) && !same_origin {
+            return Err("Refusing to fetch a private/loopback host".to_string());
+        }
     }
     Ok(parsed.to_string())
 }
@@ -1275,7 +1369,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
-            save_config,
+            save_server_config,
+            set_auto_download_images,
+            upload_attachment,
             get_poll_state,
             get_system_info,
             get_app_info,

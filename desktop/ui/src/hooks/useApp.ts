@@ -351,13 +351,7 @@ export function useApp() {
 
   // ── Connect ──
   const handleConnect = useCallback(async (url: string, username: string, password: string) => {
-    const cfg = await invoke('get_config')
-    // Preserve language/log/DND preferences; only replace the server credentials.
-    const newCfg = {
-      ...cfg,
-      server: { ...(cfg.server || {}), url, username, password, jwt: '' },
-    }
-    await invoke('save_config', { cfg: newCfg })
+    await invoke('save_server_config', { url, username, password })
     // Save to localStorage for auto-fill on next login
     localStorage.setItem('serverUrl', url)
     localStorage.setItem('username', username)
@@ -400,7 +394,7 @@ export function useApp() {
       try {
         const cfg = await invoke('get_config')
         if (cfg?.client?.uuid) setClientUuid(cfg.client.uuid)
-        if (cfg?.server?.jwt) { await refreshMessages(); setCurrentView('dashboard'); return }
+        if (cfg?.server?.hasJwt) { await refreshMessages(); setCurrentView('dashboard'); return }
         if (cfg?.server?.url) { /* pre-fill connect form */ }
       } catch {}
       setCurrentView('connect')

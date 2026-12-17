@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS messages (
     max_retries INTEGER NOT NULL DEFAULT 5,
     next_retry_at INTEGER,
     error_message TEXT,
-    idempotency_key TEXT UNIQUE,
+    idempotency_key TEXT,
     ip_address TEXT,
     ip_location TEXT,
     app TEXT,
@@ -118,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_user_id_created ON messages (user_id, cr
 CREATE INDEX IF NOT EXISTS idx_messages_channel_type_status ON messages (channel_type, status);
 CREATE INDEX IF NOT EXISTS idx_messages_topic_id ON messages (topic_id);
 CREATE INDEX IF NOT EXISTS idx_messages_user_id_topic ON messages (user_id, topic_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_user_idempotency ON messages (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 -- Push clients
 CREATE TABLE IF NOT EXISTS push_clients (

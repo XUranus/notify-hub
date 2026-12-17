@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use rand::Rng;
 
 use axum::extract::{ConnectInfo, State};
 use axum::routing::post;
@@ -120,7 +121,7 @@ async fn register(
 
     let hash = password::hash_password(&req.password)?;
     let now = chrono::Utc::now().timestamp();
-    let id: i64 = rand::random::<i64>().abs() % 80000000 + 10000000;
+    let id: i64 = rand::thread_rng().gen_range(10_000_000..90_000_000);
 
     // Extract username from email prefix (part before @)
     let username = req.email.split('@').next().unwrap_or(&req.email).to_string();

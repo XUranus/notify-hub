@@ -44,21 +44,40 @@ impl PushState {
         }
     }
 
-    pub async fn subscribe(&self, client_uuid: &str) -> broadcast::Receiver<serde_json::Value> {
-        let mut channels = self.channels.write().await;
-        let tx = channels.entry(client_uuid.to_string()).or_insert_with(|| {
-            // 64 slots: enough for burst delivery, saves ~9KB per client vs 256
-            let (tx, _) = broadcast::channel(64);
-            tx
-        });
-        tx.subscribe()
+    fn key(user_id: i64, client_uuid: &str) -> String {
+        // An empty client uuid means "all messages for this user". Give it a per-user channel
+        // instead of the shared "" key, otherwise live broadcasts addressed to concrete client
+        // uuids never reach it and two users' wildcard streams would alias.
+        if client_uuid.is_empty() {
+            format!("user:{user_id}")
+        } else {
+            client_uuid.to_string()
+        }
     }
 
-    pub async fn notify(&self, client_uuid: &str, msg: serde_json::Value) {
+    fn channel(entry: &mut HashMap<String, broadcast::Sender<serde_json::Value>>, key: String) -> broadcast::Sender<serde_json::Value> {
+        entry.entry(key).or_insert_with(|| {
+            let (tx, _) = broadcast::channel(64);
+            tx
+        }).clone()
+    }
+
+    pub async fn subscribe(&self, user_id: i64, client_uuid: &str) -> broadcast::Receiver<serde_json::Value> {
+        let mut channels = self.channels.write().await;
+        let key = Self::key(user_id, client_uuid);
+        Self::channel(&mut channels, key).subscribe()
+    }
+
+    pub async fn notify(&self, user_id: i64, client_uuid: &str, msg: serde_json::Value) {
         let channels = self.channels.read().await;
         if let Some(tx) = channels.get(client_uuid) {
-            if tx.send(msg).is_err() {
+            if tx.send(msg.clone()).is_err() {
                 tracing::debug!("[push] No active subscribers for {client_uuid}, message will be delivered via poll/reconnect");
+            }
+        }
+        if !client_uuid.is_empty() {
+            if let Some(tx) = channels.get(&format!("user:{user_id}")) {
+                let _ = tx.send(msg);
             }
         }
     }
@@ -257,7 +276,7 @@ async fn fetch_backlog_page(
     user_id: i64,
     client_uuid: &str,
     after_rowid: i64,
-) -> (Vec<PushMessageRow>, i64) {
+) -> Result<(Vec<PushMessageRow>, i64), sqlx::Error> {
     let batch: Vec<PushMessageRow> = sqlx::query_as(
         r#"SELECT pm.rowid AS rowid, pm.id, pm.client_uuid, pm.source_message_id, pm.title, pm.body,
                   pm.level, pm.tags, pm.priority, pm.url, pm.attachment, pm.format, pm.topic_id, pm.created_at,
@@ -275,11 +294,10 @@ async fn fetch_backlog_page(
     .bind(after_rowid)
     .bind(BACKLOG_BATCH_LIMIT)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
 
     let next_rowid = batch.last().map(|r| r.rowid).unwrap_or(after_rowid);
-    (batch, next_rowid)
+    Ok((batch, next_rowid))
 }
 
 /// Record [id] as already sent on this connection. Returns false when it was already seen.
@@ -876,7 +894,7 @@ async fn stream_messages(
     // receiver — and would never be re-queried on this connection, leaving a hole until the
     // next reconnect. Subscribing first means such a message is buffered by the channel; the
     // `seen` set below drops it again when the backlog turns out to have covered it.
-    let mut rx = push_state.subscribe(&client_uuid).await;
+    let mut rx = push_state.subscribe(user_id, &client_uuid).await;
 
     let stream = async_stream::stream! {
         // Hold the connection slot for the stream's whole lifetime (moved in from the
@@ -896,7 +914,13 @@ async fn stream_messages(
         let mut after_rowid: i64 = 0;
         let mut rounds = 0u32;
         loop {
-            let (batch, next_rowid) = fetch_backlog_page(&pool, user_id, &client_uuid, after_rowid).await;
+            let (batch, next_rowid) = match fetch_backlog_page(&pool, user_id, &client_uuid, after_rowid).await {
+                Ok(page) => page,
+                Err(e) => {
+                    tracing::error!("[sse] Failed to fetch backlog for user_id={user_id}: {e}");
+                    break;
+                }
+            };
             if batch.is_empty() {
                 break;
             }
@@ -939,8 +963,13 @@ async fn stream_messages(
                     );
                     let mut resync_rounds = 0u32;
                     loop {
-                        let (batch, next_rowid) =
-                            fetch_backlog_page(&pool, user_id, &client_uuid, after_rowid).await;
+                        let (batch, next_rowid) = match fetch_backlog_page(&pool, user_id, &client_uuid, after_rowid).await {
+                            Ok(page) => page,
+                            Err(e) => {
+                                tracing::error!("[sse] Failed to resync backlog for user_id={user_id}: {e}");
+                                break;
+                            }
+                        };
                         if batch.is_empty() {
                             break;
                         }
@@ -1015,7 +1044,7 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
     // Subscribe before reading the backlog, same as the SSE path: a message inserted between
     // the backlog query and a later subscribe would reach nobody (the broadcast send fails
     // silently with no receiver) and would never be re-queried on this connection.
-    let mut rx = state.push_state.subscribe(&client_uuid).await;
+    let mut rx = state.push_state.subscribe(user_id, &client_uuid).await;
 
     // Drain the undelivered backlog in insertion order. Rows are NOT marked delivered here —
     // the client's ack does that — so a socket that dies mid-backlog picks the same rows up
@@ -1026,8 +1055,13 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
     let mut after_rowid: i64 = 0;
     let mut rounds = 0u32;
     loop {
-        let (batch, next_rowid) =
-            fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid).await;
+        let (batch, next_rowid) = match fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid).await {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::error!("[ws] Failed to fetch backlog for user_id={user_id}: {e}");
+                return;
+            }
+        };
         if batch.is_empty() {
             break;
         }
@@ -1075,9 +1109,13 @@ async fn handle_ws(mut socket: WebSocket, user_id: i64, client_uuid: String, sta
                         );
                         let mut resync_rounds = 0u32;
                         loop {
-                            let (batch, next_rowid) =
-                                fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid)
-                                    .await;
+                            let (batch, next_rowid) = match fetch_backlog_page(&state.pool, user_id, &client_uuid, after_rowid).await {
+                                Ok(page) => page,
+                                Err(e) => {
+                                    tracing::error!("[ws] Failed to resync backlog for user_id={user_id}: {e}");
+                                    break;
+                                }
+                            };
                             if batch.is_empty() {
                                 break;
                             }
@@ -1320,5 +1358,16 @@ mod tests {
         // The first id was evicted, so it is sendable again (a harmless duplicate).
         assert!(remember_seen(&mut seen, &mut order, "id-0"));
         assert!(!remember_seen(&mut seen, &mut order, &format!("id-{}", SEEN_CAP)));
+    }
+
+    #[tokio::test]
+    async fn wildcard_subscriber_receives_live_notifications_for_its_user() {
+        let push = PushState::new();
+        let mut user7 = push.subscribe(7, "").await;
+        let mut user8 = push.subscribe(8, "").await;
+        let msg = serde_json::json!({"id": "m1"});
+        push.notify(7, "client-uuid", msg).await;
+        assert_eq!(user7.recv().await.unwrap()["id"], "m1");
+        assert!(user8.try_recv().is_err());
     }
 }

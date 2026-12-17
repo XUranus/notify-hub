@@ -57,6 +57,10 @@ function canPreview(mimeType: string): boolean {
   return mimeType.startsWith('image/') || mimeType.includes('pdf')
 }
 
+function isPublicImage(mimeType: string): boolean {
+  return ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/x-icon'].includes(mimeType.toLowerCase())
+}
+
 export default function Attachments() {
   const { t } = useTranslation()
   const { confirm, ConfirmDialog } = useConfirm()
@@ -137,8 +141,9 @@ export default function Attachments() {
     await load()
   }
 
-  const handleCopyUrl = async (id: string, url: string) => {
-    const full = window.location.origin + url
+  const handleCopyUrl = async (id: string, att: Attachment) => {
+    if (!isPublicImage(att.mimeType)) return
+    const full = window.location.origin + att.url
     const ok = await copyToClipboard(full)
     if (ok) {
       setCopiedId(id)
@@ -417,20 +422,22 @@ export default function Attachments() {
                           >
                             <Download className="w-3.5 h-3.5" />
                           </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 w-7 p-0"
-                            onClick={() => handleCopyUrl(att.id, att.url)}
-                            title={t('attachments_copy_url')}
-                            aria-label={t('attachments_copy_url')}
-                          >
-                            {copiedId === att.id ? (
-                              <Check className="w-3.5 h-3.5 text-green-500" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </Button>
+                          {isPublicImage(att.mimeType) && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 w-7 p-0"
+                              onClick={() => handleCopyUrl(att.id, att)}
+                              title={t('attachments_copy_url')}
+                              aria-label={t('attachments_copy_url')}
+                            >
+                              {copiedId === att.id ? (
+                                <Check className="w-3.5 h-3.5 text-green-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="sm"

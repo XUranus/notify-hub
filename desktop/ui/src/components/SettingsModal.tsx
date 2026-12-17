@@ -66,7 +66,7 @@ export function SettingsModal({ app }: Props) {
 
   const toggleAutoDownload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setAutoDownload(e.target.checked)
-    try { const c = await invoke('get_config'); c.auto_download_images = e.target.checked; await invoke('save_config', { cfg: c }) } catch { setAutoDownload(!e.target.checked) }
+    try { await invoke('set_auto_download_images', { enabled: e.target.checked }) } catch { setAutoDownload(!e.target.checked) }
   }
 
   const handleLogout = async () => {

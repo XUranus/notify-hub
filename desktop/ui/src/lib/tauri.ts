@@ -7,8 +7,10 @@ export const invoke = tauriInvoke
 export interface ServerConfig {
   url: string
   username: string
-  password: string
-  jwt: string
+  password?: string
+  jwt?: string
+  hasPassword?: boolean
+  hasJwt?: boolean
 }
 
 export interface ClientConfig {
@@ -22,6 +24,10 @@ export interface AppConfig {
   autostart: boolean
   auto_download_images: boolean
   connection_mode: string
+  log_level?: string
+  log_retention_days?: number
+  language?: string
+  dnd_until?: number
 }
 
 export interface PollStateSnapshot {
@@ -77,7 +83,9 @@ export interface Client {
 
 export const api = {
   getConfig: () => invoke<AppConfig>('get_config'),
-  saveConfig: (cfg: AppConfig) => invoke('save_config', { cfg }),
+  saveServerConfig: (url: string, username: string, password: string) =>
+    invoke('save_server_config', { url, username, password }),
+  setAutoDownloadImages: (enabled: boolean) => invoke('set_auto_download_images', { enabled }),
   reconnect: () => invoke('reconnect'),
   logout: () => invoke('logout'),
 
@@ -110,6 +118,8 @@ export const api = {
   sendMessage: (args: Record<string, unknown>) => invoke('send_message', args),
   downloadFile: (url: string, filename: string) => invoke('download_file', { url, filename }),
   fetchImageDataUrl: (url: string) => invoke<string>('fetch_image_data_url', { url }),
+  uploadAttachment: (fileName: string, mimeType: string, data: number[]) =>
+    invoke<any>('upload_attachment', { fileName, mimeType, data }),
 
   // Window
   windowMinimize: () => invoke('window_minimize'),

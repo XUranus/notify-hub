@@ -1,12 +1,17 @@
 package com.notifyhub.client.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,21 +40,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.notifyhub.client.data.I18n
+import com.notifyhub.client.data.ImageSaver
 import com.notifyhub.client.data.LocalMessage
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import java.io.File
-import android.content.ContentValues
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.os.Environment
-import android.provider.MediaStore
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -59,8 +64,46 @@ fun MessageDetailScreen(
     onDownload: (String, String) -> Unit // (url, filename) -> Unit
 ) {
     val context = LocalContext.current
+    val saveScope = rememberCoroutineScope()
     var showSaveImageSheet by remember { mutableStateOf(false) }
     var pendingSavePath by remember { mutableStateOf<String?>(null) }
+    var pendingSaveAfterPermission by remember { mutableStateOf<String?>(null) }
+
+    val saveImageOnBackground: (String) -> Unit = { path ->
+        saveScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                ImageSaver.savePng(context.applicationContext, path)
+            }
+            Toast.makeText(
+                context,
+                I18n[if (saved) "image_saved" else "save_failed"],
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val path = pendingSaveAfterPermission
+        pendingSaveAfterPermission = null
+        if (granted && path != null) {
+            saveImageOnBackground(path)
+        } else if (!granted) {
+            Toast.makeText(context, I18n["save_failed"], Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun saveImage(path: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingSaveAfterPermission = path
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        saveImageOnBackground(path)
+    }
 
     // Save image bottom sheet
     if (showSaveImageSheet) {
@@ -77,28 +120,7 @@ fun MessageDetailScreen(
                         .clickable {
                             showSaveImageSheet = false
                             val path = pendingSavePath ?: return@clickable
-                            try {
-                                val bitmap = BitmapFactory.decodeFile(path)
-                                if (bitmap != null) {
-                                    val fileName = "notifyhub_${System.currentTimeMillis()}.png"
-                                    val contentValues = ContentValues().apply {
-                                        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/NotifyHub")
-                                    }
-                                    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-                                    if (uri != null) {
-                                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                                        }
-                                        Toast.makeText(context, I18n["image_saved"], Toast.LENGTH_SHORT).show()
-                                    }
-                                } else {
-                                    Toast.makeText(context, I18n["save_failed"], Toast.LENGTH_SHORT).show()
-                                }
-                            } catch (_: Exception) {
-                                Toast.makeText(context, I18n["save_failed"], Toast.LENGTH_SHORT).show()
-                            }
+                            saveImage(path)
                         }
                         .padding(vertical = 16.dp),
                     textAlign = TextAlign.Center,
