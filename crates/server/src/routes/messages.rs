@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use notifyhub_common::error::AppError;
 use notifyhub_common::types::{ApiResponse, Message, PaginatedResponse};
-use notifyhub_common::constants::{BodyFormat, ChannelType, MessageStatus};
+use notifyhub_common::constants::{unscope_idempotency_key, BodyFormat, ChannelType, MessageStatus};
 
 use crate::auth::jwt::Claims;
 use crate::auth::middleware::{AuthUser, DualAuth, require_admin};
@@ -18,6 +18,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/messages/{id}", get(pub_get_message))
         // User API (JWT, user sees own messages)
         .route("/api/user/messages", get(v1_list_messages))
+        .route("/api/user/messages/export", get(export_user_messages))
+        .route("/api/user/messages/all", delete(delete_all_user_messages))
         .route("/api/user/messages/{id}", get(v1_get_message))
         // Admin API (JWT, admin sees all, admin-only operations)
         .route("/api/admin/messages", get(admin_list_messages))
@@ -38,6 +40,7 @@ struct ListParams {
     page_size: Option<i64>,
     status: Option<String>,
     topic: Option<String>,
+    channel: Option<String>,
     search: Option<String>,
     /// Inclusive lower bound on `created_at`, in Unix seconds.
     from: Option<i64>,
@@ -112,7 +115,7 @@ async fn list_messages_core(
     let user_id: i64 = claims.sub.parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
     let page = params.page.unwrap_or(1).max(1);
-    let page_size = params.page_size.unwrap_or(50).min(500);
+    let page_size = params.page_size.unwrap_or(50).clamp(1, 500);
     let offset = (page - 1) * page_size;
     let search = params
         .search
@@ -132,6 +135,9 @@ async fn list_messages_core(
     }
     if params.topic.is_some() {
         clauses.push("topic_id = ?");
+    }
+    if params.channel.is_some() {
+        clauses.push("channel_type = ?");
     }
     if search.is_some() {
         clauses.push("(id LIKE ? OR subject LIKE ? OR body LIKE ? OR to_address LIKE ?)");
@@ -165,6 +171,10 @@ async fn list_messages_core(
     if let Some(ref topic) = params.topic {
         count_q = count_q.bind(topic);
         list_q = list_q.bind(topic);
+    }
+    if let Some(ref channel) = params.channel {
+        count_q = count_q.bind(channel);
+        list_q = list_q.bind(channel);
     }
     if let Some(search) = search {
         let pattern = format!("%{search}%");
@@ -224,6 +234,92 @@ async fn get_message_core(
     }
 }
 
+// ── User-scoped export/delete ──
+
+async fn export_user_messages(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(params): Query<ListParams>,
+) -> Result<Json<ApiResponse<Vec<Message>>>, AppError> {
+    let user_id = auth.user_id()?;
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut clauses: Vec<&str> = vec!["user_id = ?"];
+    if params.status.is_some() {
+        clauses.push("status = ?");
+    }
+    if params.topic.is_some() {
+        clauses.push("topic_id = ?");
+    }
+    if params.channel.is_some() {
+        clauses.push("channel_type = ?");
+    }
+    if search.is_some() {
+        clauses.push("(id LIKE ? OR subject LIKE ? OR body LIKE ? OR to_address LIKE ?)");
+    }
+    if params.from.is_some() {
+        clauses.push("created_at >= ?");
+    }
+    if params.to.is_some() {
+        clauses.push("created_at < ?");
+    }
+    let where_sql = format!(" WHERE {}", clauses.join(" AND "));
+    let sql = format!(
+        "SELECT * FROM messages{where_sql} ORDER BY created_at DESC LIMIT 10000"
+    );
+    let mut q = sqlx::query_as::<_, MessageRow>(&sql).bind(user_id);
+    if let Some(ref status) = params.status {
+        q = q.bind(status);
+    }
+    if let Some(ref topic) = params.topic {
+        q = q.bind(topic);
+    }
+    if let Some(ref channel) = params.channel {
+        q = q.bind(channel);
+    }
+    if let Some(search) = search {
+        let pattern = format!("%{search}%");
+        for _ in 0..4 {
+            q = q.bind(pattern.clone());
+        }
+    }
+    if let Some(from) = params.from {
+        q = q.bind(from);
+    }
+    if let Some(to) = params.to {
+        q = q.bind(to);
+    }
+    let rows: Vec<MessageRow> = q.fetch_all(&state.pool).await?;
+    Ok(Json(ApiResponse::ok(
+        rows.into_iter().map(Message::from).collect(),
+    )))
+}
+
+async fn delete_all_user_messages(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    let user_id = auth.user_id()?;
+    let mut tx = state.pool.begin().await?;
+    let push_result = sqlx::query("DELETE FROM push_messages WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let msg_result = sqlx::query("DELETE FROM messages WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(ApiResponse::ok(serde_json::json!({
+        "deleted_messages": msg_result.rows_affected(),
+        "deleted_push_messages": push_result.rows_affected()
+    }))))
+}
+
 // ── Admin-only handlers ──
 
 async fn export_messages(
@@ -249,14 +345,21 @@ async fn delete_message(
 ) -> Result<Json<ApiResponse<()>>, AppError> {
     require_admin(&auth)?;
 
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM push_messages WHERE source_message_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     let result = sqlx::query("DELETE FROM messages WHERE id = ?")
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
 
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AppError::NotFound("message not found".into()));
     }
+    tx.commit().await?;
 
     Ok(Json(ApiResponse::success()))
 }
@@ -399,6 +502,12 @@ struct MessageRow {
 
 impl From<MessageRow> for Message {
     fn from(r: MessageRow) -> Self {
+        let idempotency_key = r
+            .idempotency_key
+            .map(|key| match r.user_id {
+                Some(user_id) => unscope_idempotency_key(user_id, &key),
+                None => key,
+            });
         Message {
             id: r.id,
             channel_type: r.channel_type.parse().unwrap_or(ChannelType::Push),
@@ -413,7 +522,7 @@ impl From<MessageRow> for Message {
             max_retries: r.max_retries as u32,
             next_retry_at: r.next_retry_at,
             error_message: r.error_message,
-            idempotency_key: r.idempotency_key,
+            idempotency_key,
             ip_address: r.ip_address,
             ip_location: r.ip_location,
             app: r.app,

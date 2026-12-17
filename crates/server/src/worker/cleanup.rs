@@ -4,6 +4,38 @@ use tokio::time::{sleep, Duration};
 
 use crate::config::Config;
 
+/// Delete messages together with their corresponding push delivery rows. Deleting only the
+/// source message leaves undelivered push_messages that can still be replayed from backlog.
+async fn delete_messages_with_push(
+    pool: &SqlitePool,
+    ids: &[String],
+) -> anyhow::Result<i64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut tx = pool.begin().await?;
+
+        let push_sql = format!("DELETE FROM push_messages WHERE source_message_id IN ({placeholders})");
+        let mut push_q = sqlx::query(&push_sql);
+        for id in chunk {
+            push_q = push_q.bind(id);
+        }
+        push_q.execute(&mut *tx).await?;
+
+        let msg_sql = format!("DELETE FROM messages WHERE id IN ({placeholders})");
+        let mut msg_q = sqlx::query(&msg_sql);
+        for id in chunk {
+            msg_q = msg_q.bind(id);
+        }
+        deleted += msg_q.execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+    }
+    Ok(deleted as i64)
+}
+
 /// Start the cleanup scheduler (runs every hour)
 pub async fn start(pool: SqlitePool, config: Arc<Config>) {
     tracing::info!("[cleanup] Starting cleanup scheduler");
@@ -128,12 +160,15 @@ async fn cleanup_expired_messages(pool: &SqlitePool, now: i64) -> anyhow::Result
 
     for (user_id, expiry_days) in users {
         let cutoff = now - (expiry_days * 86400);
-        let result = sqlx::query("DELETE FROM messages WHERE user_id = ? AND created_at < ?")
-            .bind(user_id)
-            .bind(cutoff)
-            .execute(pool)
-            .await?;
-        total += result.rows_affected() as i64;
+        let ids: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM messages WHERE user_id = ? AND created_at < ?",
+        )
+        .bind(user_id)
+        .bind(cutoff)
+        .fetch_all(pool)
+        .await?;
+        let ids: Vec<String> = ids.into_iter().map(|(id,)| id).collect();
+        total += delete_messages_with_push(pool, &ids).await?;
     }
 
     Ok(total)
@@ -161,14 +196,21 @@ async fn trim_user_messages(pool: &SqlitePool) -> anyhow::Result<i64> {
 
         if count.0 > max_messages {
             let excess = count.0 - max_messages;
-            sqlx::query(
-                "DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE user_id = ? ORDER BY created_at ASC LIMIT ?)"
+            // Never trim messages that are still queued/in-flight; only terminal rows can be
+            // discarded safely. Without the status filter a large backlog could delete messages
+            // before the worker ever attempted them.
+            let ids: Vec<(String,)> = sqlx::query_as(
+                r#"SELECT id FROM messages
+                   WHERE user_id = ?
+                     AND status IN ('sent', 'delivered', 'failed', 'dead')
+                   ORDER BY created_at ASC LIMIT ?"#,
             )
             .bind(user_id)
             .bind(excess)
-            .execute(pool)
+            .fetch_all(pool)
             .await?;
-            total += excess;
+            let ids: Vec<String> = ids.into_iter().map(|(id,)| id).collect();
+            total += delete_messages_with_push(pool, &ids).await?;
         }
     }
 

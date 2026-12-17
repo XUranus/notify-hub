@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL,
     password TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
+    password_changed_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 

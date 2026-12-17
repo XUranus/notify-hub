@@ -66,7 +66,7 @@ Open `http://localhost:9527` and login with `admin` / `admin123`.
 | `LOG_PATH` | `notifyhub-logs` | Logs storage (volume or host path) |
 | `ADMIN_USERNAME` | `admin` | Admin username |
 | `ADMIN_PASSWORD` | `admin123` | Admin password |
-| `JWT_SECRET` | *(auto)* | Secret for signing JWT tokens |
+| `JWT_SECRET` | *(required in Docker)* | Secret for signing JWT tokens; set a strong random value in `.env` |
 
 See [deploy/README.md](deploy/README.md) for detailed documentation.
 

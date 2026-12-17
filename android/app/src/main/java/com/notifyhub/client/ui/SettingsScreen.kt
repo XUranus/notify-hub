@@ -88,6 +88,7 @@ fun SettingsScreen(
     actualConnectionMode: String = "poll"
 ) {
     val context = LocalContext.current
+    val logoutScope = rememberCoroutineScope()
     var showDeviceNameDialog by remember { mutableStateOf(false) }
     var deviceName by remember { mutableStateOf(currentConfig.clientName) }
 
@@ -992,7 +993,15 @@ fun SettingsScreen(
                             FcmSync.onLogout(context)
                             ConfigStore.clearJwt(context)
                             showLogoutConfirm = false
-                            onLogout()
+                            logoutScope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { MessageStore.deleteAll(context.applicationContext) }
+                                } catch (e: Exception) {
+                                    AppLogger.e("SettingsScreen", "Failed to clear messages on logout", e)
+                                } finally {
+                                    onLogout()
+                                }
+                            }
                         }) {
                             Text(i18n("confirm"), color = MaterialTheme.colorScheme.error)
                         }

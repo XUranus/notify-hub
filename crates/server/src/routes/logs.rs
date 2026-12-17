@@ -35,7 +35,7 @@ async fn list_logs(
     require_admin(&auth)?;
 
     let page = params.page.unwrap_or(1).max(1);
-    let page_size = params.page_size.unwrap_or(50).min(500);
+    let page_size = params.page_size.unwrap_or(50).clamp(1, 500);
     let offset = (page - 1) * page_size;
 
     // Use parameterized queries to prevent SQL injection
@@ -143,11 +143,22 @@ async fn update_log_settings(
 /// SSE endpoint for real-time log streaming
 async fn log_stream(
     State(state): State<AppState>,
-    _auth: AuthUser,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    auth: AuthUser,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
+    require_admin(&auth)?;
+
+    // Logs contain internal details; do not let an admin session open unbounded streams.
+    let permit = state
+        .connection_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal("connection limit is closed".into()))?;
     let mut rx = state.log_broadcaster.subscribe();
 
     let stream = async_stream::stream! {
+        let _permit = permit;
+
         // Initial heartbeat
         yield Ok(Event::default().comment("connected"));
 
@@ -164,9 +175,9 @@ async fn log_stream(
         }
     };
 
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         axum::response::sse::KeepAlive::new()
             .interval(std::time::Duration::from_secs(30))
             .text("heartbeat"),
-    )
+    ))
 }

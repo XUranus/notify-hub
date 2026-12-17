@@ -26,15 +26,21 @@ fun groupByTopic(messages: List<LocalMessage>): List<TopicGroup> {
         groups.getOrPut(key) { mutableListOf() }.add(m)
     }
     return groups.entries.map { (key, msgs) ->
-        val first = msgs.first()
+        val sorted = msgs.sortedByDescending { it.receivedAt }
+        val latest = sorted.first()
+        // Newest message metadata is preferred, but a message delivered over the old FCM
+        // path could have lost its optional topicIcon (payload cap). Fall back to an older
+        // message in the same topic so one incomplete row does not blank the whole topic.
+        fun firstText(selector: (LocalMessage) -> String?): String? =
+            sorted.firstNotNullOfOrNull { selector(it)?.takeIf { value -> value.isNotBlank() } }
         TopicGroup(
             key = key,
-            topicId = first.topicId,
-            topicName = first.topicName,
-            topicDisplayName = first.topicDisplayName,
-            topicDescription = first.topicDescription,
-            topicIcon = first.topicIcon,
-            messages = msgs.sortedByDescending { it.receivedAt },
+            topicId = latest.topicId,
+            topicName = latest.topicName?.takeIf { it.isNotBlank() } ?: firstText { it.topicName },
+            topicDisplayName = latest.topicDisplayName?.takeIf { it.isNotBlank() } ?: firstText { it.topicDisplayName },
+            topicDescription = latest.topicDescription?.takeIf { it.isNotBlank() } ?: firstText { it.topicDescription },
+            topicIcon = latest.topicIcon?.takeIf { it.isNotBlank() } ?: firstText { it.topicIcon },
+            messages = sorted,
         )
     }.sortedWith(compareByDescending<TopicGroup> { it.topicId != null }.thenByDescending { it.messages.firstOrNull()?.receivedAt ?: "" })
 }

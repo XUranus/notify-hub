@@ -4,13 +4,15 @@ import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import androidx.room.withTransaction
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -162,45 +164,63 @@ object MessageStore {
 
     // ── Initialization / Migration ──────────────────────────────────────────
 
-    private var migrated = false
+    private val migrationMutex = Mutex()
+    @Volatile private var migrated = false
 
-    private fun ensureMigrated(context: Context) {
+    /**
+     * Move legacy SharedPreferences messages into Room once, serialized with all callers.
+     * The old fire-and-forget launch set `migrated = true` first, so a concurrent delete/query
+     * could race the insert and a failed migration was never retried.
+     */
+    private suspend fun ensureMigrated(context: Context) {
         if (migrated) return
-        migrated = true
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val json = prefs.getString(KEY_LIST, null) ?: return
-        if (json == "[]") {
-            prefs.edit().clear().apply()
-            return
-        }
-        try {
-            val type = object : TypeToken<List<LocalMessage>>() {}.type
-            val old: List<LocalMessage> = gson.fromJson(json, type)
-            if (old.isEmpty()) {
-                prefs.edit().clear().apply()
-                return
-            }
-            CoroutineScope(Dispatchers.IO).launch {
+        migrationMutex.withLock {
+            if (migrated) return
+            withContext(Dispatchers.IO) {
+                val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                val json = prefs.getString(KEY_LIST, null)
+                if (json == null) {
+                    migrated = true
+                    return@withContext
+                }
+                if (json == "[]" || json.isBlank()) {
+                    prefs.edit().clear().apply()
+                    migrated = true
+                    return@withContext
+                }
+                val old: List<LocalMessage> = try {
+                    val type = object : TypeToken<List<LocalMessage>>() {}.type
+                    gson.fromJson(json, type)
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "Migration parse failed", e)
+                    return@withContext
+                }
+                if (old.isEmpty()) {
+                    prefs.edit().clear().apply()
+                    migrated = true
+                    return@withContext
+                }
                 try {
                     val dao = AppDatabase.getInstance(context).messageDao()
                     val entities = old.map { it.toEntity() }
+                    // Insert and clear atomically from the app's perspective: a crash before the
+                    // clear leaves prefs in place and the retry is idempotent (same message ids).
                     dao.insertAll(entities)
                     prefs.edit().clear().apply()
+                    migrated = true
                     AppLogger.i(TAG, "Migrated ${entities.size} messages from SharedPreferences to Room")
                 } catch (e: Exception) {
-                    AppLogger.e(TAG, "Migration failed", e)
+                    AppLogger.e(TAG, "Migration failed (will retry)", e)
                 }
             }
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Migration parse failed", e)
         }
     }
 
     // ── Reactive queries (Flow) ─────────────────────────────────────────────
 
     fun getAllFlow(context: Context): Flow<List<LocalMessage>> {
-        ensureMigrated(context)
         return AppDatabase.getInstance(context).messageDao().getAllFlow()
+            .onStart { ensureMigrated(context) }
             .debounce(100)
             .map { list -> list.map { it.toLocal() } }
             .flowOn(Dispatchers.IO)
@@ -211,7 +231,6 @@ object MessageStore {
         filter: MessageFilter,
         searchQuery: String = "",
     ): Flow<List<LocalMessage>> {
-        ensureMigrated(context)
         val dao = AppDatabase.getInstance(context).messageDao()
         val baseFlow: Flow<List<MessageEntity>> = when {
             searchQuery.isNotBlank() -> dao.searchFlow(searchQuery)
@@ -221,6 +240,7 @@ object MessageStore {
             else -> dao.getAllFlow()
         }
         return baseFlow
+            .onStart { ensureMigrated(context) }
             .debounce(100)
             .map { list ->
                 list
@@ -238,9 +258,10 @@ object MessageStore {
     }
 
     fun getUnreadCountFlow(context: Context): Flow<Int> {
-        ensureMigrated(context)
         return AppDatabase.getInstance(context).messageDao().getUnreadCountFlow()
+            .onStart { ensureMigrated(context) }
             .debounce(100)
+            .flowOn(Dispatchers.IO)
     }
 
     suspend fun getById(context: Context, id: String): LocalMessage? {
@@ -324,6 +345,31 @@ object MessageStore {
             AppLogger.i(TAG, "Stored ${newMessages.size} new messages (${messages.size - newMessages.size} duplicates)")
         }
         return newMessages
+    }
+
+    /**
+     * Refresh local message rows with server-side topic metadata.
+     *
+     * Rows stored from an old truncated FCM payload can lack `topicIcon` entirely. The server
+     * topic is authoritative, so matching local rows are refreshed when the app connects.
+     */
+    suspend fun applyTopicMetadata(context: Context, topics: List<TopicInfo>) {
+        if (topics.isEmpty()) return
+        ensureMigrated(context)
+        val db = AppDatabase.getInstance(context)
+        db.withTransaction {
+            val dao = db.messageDao()
+            for (topic in topics) {
+                val topicId = topic.id?.takeIf { it.isNotBlank() } ?: continue
+                dao.updateTopicMetadata(
+                    topicId = topicId,
+                    name = topic.name,
+                    displayName = topic.displayName,
+                    description = topic.description,
+                    icon = topic.icon,
+                )
+            }
+        }
     }
 
     suspend fun markAsRead(context: Context, id: String) {

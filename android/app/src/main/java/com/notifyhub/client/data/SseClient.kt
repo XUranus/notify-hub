@@ -1,15 +1,12 @@
 package com.notifyhub.client.data
 
 import com.google.gson.Gson
-import com.notifyhub.client.Constants
 import com.google.gson.reflect.TypeToken
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
-import java.util.concurrent.TimeUnit
 
 /**
  * SSE client for real-time push notification delivery.
@@ -25,13 +22,6 @@ class SseClient(
     private val onClosed: () -> Unit,
     private val onAuthError: (() -> Unit)? = null,
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(Constants.CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
-        // Keep-alives arrive every 30s, so silence beyond SSE_TIMEOUT_SECS means the connection is
-        // dead and should be re-established.
-        .readTimeout(Constants.SSE_TIMEOUT_SECS, TimeUnit.SECONDS)
-        .build()
-
     private val gson = Gson()
     private var eventSource: EventSource? = null
 
@@ -86,7 +76,7 @@ class SseClient(
             }
         }
 
-        eventSource = EventSources.createFactory(client).newEventSource(request, listener)
+        eventSource = EventSources.createFactory(HttpClients.sse).newEventSource(request, listener)
     }
 
     fun stop() {

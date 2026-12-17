@@ -7,6 +7,7 @@ use notifyhub_common::schemas::{CreateUserRequest, UpdateUserRequest};
 use notifyhub_common::types::ApiResponse;
 use notifyhub_common::schemas::UserInfo;
 use notifyhub_common::constants::UserRole;
+use validator::Validate;
 
 use crate::auth::middleware::{AuthUser, require_admin};
 use crate::auth::password;
@@ -73,6 +74,7 @@ async fn create_user(
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<ApiResponse<UserInfo>>, AppError> {
     require_admin(&auth)?;
+    req.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
     // Block creating admin role users via API
     if req.role == UserRole::Admin {

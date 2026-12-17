@@ -1,7 +1,7 @@
 import React, { useState, useRef, useCallback, useEffect, useMemo, startTransition } from 'react'
 import { api } from '../lib/tauri'
 import type { Message, TopicGroup } from '../hooks/useApp'
-import { renderMarkdown, renderJsonSyntax } from '../lib/render'
+import { renderMarkdown, renderJsonSyntax, sanitizeHtml } from '../lib/render'
 
 interface Props { app: any }
 
@@ -27,7 +27,7 @@ function renderBodyCached(m: Message): { bodyHtml: string; bodyClass: string } {
   if (!hit) {
     if (m.format === 'json') hit = { bodyHtml: renderJsonSyntax(m.body || ''), bodyClass: 'json' }
     else if (m.format === 'markdown' || m.format === 'md') hit = { bodyHtml: renderMarkdown(m.body || ''), bodyClass: 'markdown' }
-    else if (m.format === 'html') hit = { bodyHtml: m.body || '', bodyClass: 'html-content' }
+    else if (m.format === 'html') hit = { bodyHtml: sanitizeHtml(m.body || ''), bodyClass: 'html-content' }
     else hit = { bodyHtml: (m.body || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>'), bodyClass: '' }
     const cost = key.length + hit.bodyHtml.length
     // evict oldest entries until the new one fits the byte budget

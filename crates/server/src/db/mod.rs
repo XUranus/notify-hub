@@ -64,6 +64,24 @@ async fn run_incremental_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             .await?;
     }
 
+    // Track the instant a user changed their password so older JWTs can be revoked
+    // server-side instead of remaining valid for their full 90-day lifetime.
+    let has_password_changed_at: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'password_changed_at'",
+    )
+    .fetch_one(pool)
+    .await?
+        > 0;
+
+    if !has_password_changed_at {
+        tracing::info!("[db] Adding password_changed_at column to users table...");
+        sqlx::raw_sql(
+            "ALTER TABLE users ADD COLUMN password_changed_at INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+
     // Add description column to topics table if it doesn't exist
     let has_description_column: bool = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM pragma_table_info('topics') WHERE name = 'description'",

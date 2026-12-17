@@ -81,8 +81,12 @@ export function renderMarkdown(md: string): string {
   html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
   // Italic
   html = html.replace(/\*(.+?)\*/g, '<em>$1</em>')
-  // Links
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+  // Links — only safe schemes are turned into anchors; javascript:/data: stay text.
+  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, href: string) =>
+    isSafeUrl(href, false)
+      ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      : label
+  )
   // Headings
   html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>')
   html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>')
@@ -169,12 +173,82 @@ export function isHtmlContent(body: string): boolean {
   return /<[a-z][\s\S]*>/i.test(body)
 }
 
+const ALLOWED_HTML_TAGS = new Set([
+  'a', 'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'del', 'code', 'pre',
+  'p', 'br', 'hr', 'ul', 'ol', 'li', 'blockquote', 'h1', 'h2', 'h3', 'h4',
+  'h5', 'h6', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'img',
+  'span', 'div', 'sub', 'sup', 'mark', 'small',
+])
+
+const ALLOWED_HTML_ATTRS: Record<string, Set<string>> = {
+  '*': new Set(['title']),
+  a: new Set(['href', 'title']),
+  img: new Set(['src', 'alt', 'title', 'width', 'height']),
+  th: new Set(['colspan', 'rowspan', 'title']),
+  td: new Set(['colspan', 'rowspan', 'title']),
+  code: new Set(['class', 'title']),
+}
+
+export function isSafeUrl(url: string, allowImageData = false): boolean {
+  const value = url.trim()
+  if (!value) return false
+  const lower = value.toLowerCase()
+  if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:') || lower.startsWith('#')) {
+    return true
+  }
+  // Relative paths are safe when they are not protocol-relative (`//evil`).
+  if (lower.startsWith('/') && !lower.startsWith('//')) return true
+  if (allowImageData && /^data:image\/(png|jpeg|gif|webp);base64,/i.test(value)) return true
+  return false
+}
+
+/** Allowlist-based sanitizer for user-supplied HTML message bodies. */
 export function sanitizeHtml(html: string): string {
-  // Basic sanitizer: strip script/event handlers
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/on\w+="[^"]*"/gi, '')
-    .replace(/on\w+='[^']*'/gi, '')
+  if (typeof DOMParser === 'undefined') return escapeHtml(html)
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+
+  const walk = (node: Node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === 3) continue
+      if (child.nodeType !== 1) {
+        child.parentNode?.removeChild(child)
+        continue
+      }
+      const el = child as HTMLElement
+      const tag = el.tagName.toLowerCase()
+      if (!ALLOWED_HTML_TAGS.has(tag)) {
+        if (['script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'svg', 'math'].includes(tag)) {
+          el.remove()
+          continue
+        }
+        const parent = el.parentNode
+        if (parent) {
+          while (el.firstChild) parent.insertBefore(el.firstChild, el)
+          el.remove()
+        }
+        continue
+      }
+
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase()
+        const allowed = ALLOWED_HTML_ATTRS[tag]?.has(name) || ALLOWED_HTML_ATTRS['*']?.has(name)
+        if (!allowed) {
+          el.removeAttribute(attr.name)
+          continue
+        }
+        if (name === 'href' && !isSafeUrl(attr.value, false)) el.removeAttribute(attr.name)
+        if (name === 'src' && !isSafeUrl(attr.value, true)) el.removeAttribute(attr.name)
+      }
+      if (tag === 'a') {
+        el.setAttribute('target', '_blank')
+        el.setAttribute('rel', 'noopener noreferrer')
+      }
+      walk(el)
+    }
+  }
+
+  walk(doc.body)
+  return doc.body.innerHTML
 }
 
 export function buildCurlExample(url: string, jwt: string, uuid: string): string {

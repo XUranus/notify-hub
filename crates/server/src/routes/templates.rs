@@ -9,6 +9,7 @@ use notifyhub_common::constants::ChannelType;
 
 use crate::auth::middleware::{AuthUser, require_admin};
 use crate::AppState;
+use validator::Validate;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -53,6 +54,7 @@ async fn create_template(
     Json(req): Json<CreateTemplateRequest>,
 ) -> Result<Json<ApiResponse<Template>>, AppError> {
     require_admin(&auth)?;
+    req.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp();

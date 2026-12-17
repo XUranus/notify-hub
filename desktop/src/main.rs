@@ -168,13 +168,20 @@ fn clear_messages(store: tauri::State<'_, Arc<MessageStore>>) {
     store.clear();
 }
 
-#[tauri::command]
-fn open_url(url: String) -> Result<(), String> {
-    log::info!("[cmd] Open URL: {}", url);
-    open::that(&url).map_err(|e| {
-        log::error!("[cmd] Failed to open URL: {}", e);
-        e.to_string()
-    })
+/// Resolve attachment URLs against the configured server and allow only http(s). Relative
+/// `/uploads/...` URLs come from the API; file:// or other schemes must never reach reqwest.
+fn resolve_http_url(input: &str) -> Result<String, String> {
+    let configured = AppConfig::load()
+        .map(|c| c.server.url)
+        .unwrap_or_else(|| "http://localhost:4321".to_string());
+    let base = reqwest::Url::parse(&configured).map_err(|e| format!("Invalid server URL: {e}"))?;
+    let parsed = reqwest::Url::parse(input)
+        .or_else(|_| base.join(input))
+        .map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Unsupported URL scheme (only http/https are allowed)".to_string());
+    }
+    Ok(parsed.to_string())
 }
 
 #[tauri::command]
@@ -199,6 +206,7 @@ async fn download_file(url: String, filename: String, app: tauri::AppHandle) -> 
 
     // Download file (reject if > 10MB)
     const MAX_DOWNLOAD_SIZE: u64 = 10 * 1024 * 1024;
+    let url = resolve_http_url(&url)?;
     let resp = reqwest::get(&url).await.map_err(|e| { log::error!("[cmd] Download HTTP failed: {}", e); format!("Download failed: {}", e) })?;
     if let Some(content_length) = resp.content_length() {
         if content_length > MAX_DOWNLOAD_SIZE {
@@ -218,42 +226,6 @@ async fn download_file(url: String, filename: String, app: tauri::AppHandle) -> 
     Ok(())
 }
 
-#[tauri::command]
-fn read_image_data_url(path: String) -> Result<String, String> {
-    const MAX_SIZE: u64 = 10 * 1024 * 1024; // 10MB
-    let meta = std::fs::metadata(&path).map_err(|e| format!("Stat failed: {}", e))?;
-    if meta.len() > MAX_SIZE {
-        return Err(format!("File too large ({:.1} MB)", meta.len() as f64 / 1024.0 / 1024.0));
-    }
-    let bytes = std::fs::read(&path).map_err(|e| format!("Read failed: {}", e))?;
-    let ext = std::path::Path::new(&path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png");
-    let mime = match ext {
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        _ => "image/png",
-    };
-    // Manual base64 encoding
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut b64 = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        b64.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        b64.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 { b64.push(CHARS[((triple >> 6) & 0x3F) as usize] as char) } else { b64.push('=') }
-        if chunk.len() > 2 { b64.push(CHARS[(triple & 0x3F) as usize] as char) } else { b64.push('=') }
-    }
-    Ok(format!("data:{};base64,{}", mime, b64))
-}
-
 /// Fetch an image from a URL and return it as a data URL (base64-encoded).
 /// Used for inline image preview in the message detail view.
 #[tauri::command]
@@ -261,6 +233,7 @@ async fn fetch_image_data_url(url: String) -> Result<String, String> {
     use base64::Engine;
     const MAX_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
+    let url = resolve_http_url(&url)?;
     let resp = reqwest::get(&url).await.map_err(|e| format!("Fetch failed: {}", e))?;
     if let Some(content_length) = resp.content_length() {
         if content_length > MAX_SIZE {
@@ -602,7 +575,9 @@ fn window_close(window: tauri::Window) -> Result<(), String> {
 #[tauri::command]
 fn update_tray_status(tray_items: tauri::State<'_, TrayMenuItems>, connected: bool, mode: Option<String>, error: Option<String>) {
     let text = if let Some(ref err) = error {
-        format!("● Error: {}", if err.len() > 30 { &err[..30] } else { err })
+        let truncated: String = err.chars().take(30).collect();
+        let display = if err.chars().count() > 30 { format!("{truncated}…") } else { err.clone() };
+        format!("● Error: {display}")
     } else if connected {
         match mode.as_deref() {
             Some("sse") => "● Connected (SSE)".to_string(),
@@ -1318,9 +1293,7 @@ fn main() {
             drain_has_new,
             delete_message,
             clear_messages,
-            open_url,
             download_file,
-            read_image_data_url,
             fetch_image_data_url,
             reconnect,
             send_message,

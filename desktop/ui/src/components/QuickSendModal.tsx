@@ -12,7 +12,7 @@ export function QuickSendModal({ app }: Props) {
     setSending(true)
     try {
       const cfg = await invoke('get_config')
-      await invoke('send_message', { msg: { channel:'push', title:'Quick Test', body:'Hello from Quick Send', clientUuid: cfg.client.uuid } })
+      await invoke('send_message', { channel: 'push', to: cfg.client.uuid, subject: 'Quick Test', body: 'Hello from Quick Send' })
       showToast(T.composeSent, 'success')
       app.setQuickSendOpen(false)
     } catch (e) { showToast(`${T.error}: ${e}`, 'error') }

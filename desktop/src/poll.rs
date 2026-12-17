@@ -347,8 +347,28 @@ pub fn start_polling(config: AppConfig, state: Arc<Mutex<PollState>>, msg_store:
                             s.was_connected = true;
                         }
                         log::info!("[poll] Received {} message(s) via Poll", messages.len());
+                        let ack_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                         for msg in messages {
                             process_message(&msg, &msg_store, &debounce, auto_download, &server_url, "poll").await;
+                        }
+                        // Poll responses do not mark rows delivered server-side; ACK after storing
+                        // them, otherwise the same first page is returned on every poll forever.
+                        if !ack_ids.is_empty() {
+                            let mut ack_ok = false;
+                            for attempt in 0..3 {
+                                match api.ack(&uuid, &ack_ids).await {
+                                    Ok(_) => { ack_ok = true; break; }
+                                    Err(e) => {
+                                        log::warn!("[poll] ACK attempt {}/3 failed: {}", attempt + 1, e);
+                                        if attempt < 2 {
+                                            tokio::time::sleep(Duration::from_secs(1)).await;
+                                        }
+                                    }
+                                }
+                            }
+                            if !ack_ok {
+                                log::error!("[poll] ACK failed after 3 attempts for {} messages", ack_ids.len());
+                            }
                         }
                         true
                     }

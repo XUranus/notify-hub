@@ -3,6 +3,7 @@ use notifyhub_common::constants::DEFAULT_DESKTOP_SERVER_URL;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Generate a deterministic UUID v5 from device hardware info.
 /// Uses hostname + machine-id (Linux/macOS) or hostname + username (fallback)
@@ -167,6 +168,11 @@ impl AppConfig {
         if let Err(e) = fs::create_dir_all(&dir) {
             warn!("[config] Failed to create config dir: {}", e);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
         let path = dir.join("config.toml");
         debug!("[config] Config path: {:?}", path);
         path
@@ -202,16 +208,33 @@ impl AppConfig {
         let path = Self::config_path();
         info!("[config] Saving config to {:?}", path);
         let content = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        match fs::write(&path, content) {
-            Ok(()) => {
-                info!("[config] Config saved");
-                Ok(())
-            }
-            Err(e) => {
-                error!("[config] Failed to save config: {}", e);
-                Err(e.to_string())
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_file_name(format!(
+            "config.toml.tmp.{}.{}",
+            std::process::id(),
+            nanos
+        ));
+        if let Err(e) = fs::write(&tmp, content) {
+            error!("[config] Failed to write temp config: {}", e);
+            return Err(e.to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+                warn!("[config] Failed to restrict config permissions: {}", e);
             }
         }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            error!("[config] Failed to replace config atomically: {}", e);
+            return Err(e.to_string());
+        }
+        info!("[config] Config saved");
+        Ok(())
     }
 
     pub fn default_with_uuid() -> Self {

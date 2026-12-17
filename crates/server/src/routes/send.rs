@@ -4,10 +4,12 @@ use axum::extract::{ConnectInfo, State};
 use axum::routing::post;
 use axum::{Json, Router};
 
+use notifyhub_common::constants::{scope_idempotency_key};
 use notifyhub_common::error::AppError;
 use notifyhub_common::schemas::{SendMessageRequest, SendBatchRequest};
 use notifyhub_common::types::ApiResponse;
 use notifyhub_common::schemas::SendResponse;
+use validator::Validate;
 
 use crate::auth::middleware::DualAuth;
 use crate::AppState;
@@ -24,22 +26,38 @@ async fn send_message(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<ApiResponse<SendResponse>>, AppError> {
+    req.validate().map_err(|e| AppError::Validation(e.to_string()))?;
     let user_id: i64 = auth.claims.sub.parse()
         .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
+    let channel_type: notifyhub_common::constants::ChannelType = req
+        .channel
+        .parse()
+        .map_err(|e: String| AppError::BadRequest(e))?;
+    if !auth.allows_channel(channel_type.as_str()) {
+        return Err(AppError::Forbidden(format!(
+            "API token is not allowed to use channel '{}'",
+            channel_type.as_str()
+        )));
+    }
 
     // Validate that body, template, or attachment is provided
     if req.body.is_none() && req.template_name.is_none() && req.attachment.is_none() {
         return Err(AppError::BadRequest("body, template, or attachment is required".into()));
     }
 
-    // Check idempotency. Scoped to the calling user: the key is client-chosen, so without
-    // the filter one user could probe another's keys and learn their message ids/status.
-    if let Some(ref key) = req.idempotency_key {
+    // Check idempotency. The database constraint on idempotency_key is global, so new keys
+    // are stored namespaced by user; also match legacy raw keys for this user.
+    let scoped_idempotency_key = req
+        .idempotency_key
+        .as_ref()
+        .map(|key| scope_idempotency_key(user_id, key));
+    if let (Some(ref raw_key), Some(ref scoped_key)) = (&req.idempotency_key, &scoped_idempotency_key) {
         let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, status FROM messages WHERE idempotency_key = ? AND user_id = ?",
+            "SELECT id, status FROM messages WHERE user_id = ? AND (idempotency_key = ? OR idempotency_key = ?)",
         )
-        .bind(key)
         .bind(user_id)
+        .bind(raw_key)
+        .bind(scoped_key)
         .fetch_optional(&state.pool)
         .await?;
 
@@ -73,10 +91,6 @@ async fn send_message(
     };
 
     let body_str = body.unwrap_or_default();
-
-    // Find default channel for this type
-    let channel_type: notifyhub_common::constants::ChannelType = req.channel.parse()
-        .map_err(|e: String| AppError::BadRequest(e))?;
 
     let channel_id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM channels WHERE type = ? AND enabled = 1 AND is_default = 1 LIMIT 1",
@@ -136,7 +150,7 @@ async fn send_message(
     .bind(&subject)
     .bind(&body_str)
     .bind(if effective_scheduled.is_some() { "queued" } else { "queued" })
-    .bind(&req.idempotency_key)
+    .bind(&scoped_idempotency_key)
     .bind(&sender_ip)
     .bind(&ip_location)
     .bind(&topic_id)
@@ -159,12 +173,13 @@ async fn send_message(
             // Two concurrent requests raced past the SELECT above and collided on the
             // idempotency key. The constraint decided who inserted; return the winner's row
             // so both callers observe the same message id.
-            if let Some(ref key) = req.idempotency_key {
+            if let (Some(ref raw_key), Some(ref scoped_key)) = (&req.idempotency_key, &scoped_idempotency_key) {
                 let existing: Option<(String, String)> = sqlx::query_as(
-                    "SELECT id, status FROM messages WHERE idempotency_key = ? AND user_id = ?",
+                    "SELECT id, status FROM messages WHERE user_id = ? AND (idempotency_key = ? OR idempotency_key = ?)",
                 )
-                .bind(key)
                 .bind(user_id)
+                .bind(raw_key)
+                .bind(scoped_key)
                 .fetch_optional(&state.pool)
                 .await?;
                 if let Some((existing_id, status)) = existing {

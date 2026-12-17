@@ -235,7 +235,19 @@ class PollService : Service() {
     @Volatile private var connectionEpoch = 0L
 
     private fun startPolling() {
-        if (pollJob?.isActive == true) return
+        // onStart()/ACTION_START arrives repeatedly (every foreground transition). The startup
+        // job completes once the mode/client is launched, so checking only pollJob restarted
+        // every connection and replayed backlogs. Guard against any active transport instead.
+        val alreadyActive = pollJob?.isActive == true ||
+            modeJob?.isActive == true ||
+            sseClient != null ||
+            wsClient != null ||
+            reconnectJob?.isActive == true ||
+            registrationJob?.isActive == true
+        if (isRunning && alreadyActive) {
+            AppLogger.d(TAG, "startPolling ignored: service already active")
+            return
+        }
         isRunning = true
         instance = this
         beginSyncing()
@@ -683,11 +695,13 @@ class PollService : Service() {
             onError = { e ->
                 AppLogger.e(TAG, "SSE error: ${e.message}")
                 finishSyncing()
+                if (!stopping && epoch == connectionEpoch) handlePollError(e)
                 scheduleReconnect(epoch, "sse") { sseClient?.stop(); sseClient = null }
             },
             onClosed = {
                 AppLogger.w(TAG, "SSE closed")
                 finishSyncing()
+                if (!stopping && epoch == connectionEpoch) handlePollError(Exception("SSE connection closed"))
                 scheduleReconnect(epoch, "sse") { sseClient?.stop(); sseClient = null }
             },
             onAuthError = {
@@ -724,11 +738,13 @@ class PollService : Service() {
             onError = { e ->
                 AppLogger.e(TAG, "WS error: ${e.message}")
                 finishSyncing()
+                if (!stopping && epoch == connectionEpoch) handlePollError(e)
                 scheduleReconnect(epoch, "ws") { wsClient?.stop(); wsClient = null }
             },
             onClosed = {
                 AppLogger.w(TAG, "WS closed")
                 finishSyncing()
+                if (!stopping && epoch == connectionEpoch) handlePollError(Exception("WebSocket connection closed"))
                 scheduleReconnect(epoch, "ws") { wsClient?.stop(); wsClient = null }
             },
             onAuthError = {

@@ -130,8 +130,8 @@ export const channelsApi = {
   update: (id: string, data: any) => request<any>('PUT', `/admin/channels/${id}`, data),
   delete: (id: string) => request<any>('DELETE', `/admin/channels/${id}`),
   test: (id: string) => request<{ success: boolean; message: string }>('POST', `/admin/channels/${id}/test`),
-  testConfig: (type: string, config: Record<string, unknown>) =>
-    request<{ success: boolean; message: string }>('POST', '/admin/channels/test-config', { type, config }),
+  testConfig: (type: string, config: Record<string, unknown>, id?: string) =>
+    request<{ success: boolean; message: string }>('POST', '/admin/channels/test-config', { type, id, config }),
 }
 
 // ── Tokens ──
@@ -181,18 +181,21 @@ export const messagesApi = {
     const qs = query.toString()
     return request<any>('GET', `/user/messages${qs ? `?${qs}` : ''}`)
   },
-  export: (params?: { status?: string; channel?: string }) => {
+  export: (params?: { status?: string; channel?: string; search?: string; from?: number; to?: number }) => {
     const query = new URLSearchParams()
     if (params?.status) query.set('status', params.status)
     if (params?.channel) query.set('channel', params.channel)
+    if (params?.search) query.set('search', params.search)
+    if (params?.from != null) query.set('from', String(params.from))
+    if (params?.to != null) query.set('to', String(params.to))
     const qs = query.toString()
-    return request<any>('GET', `/admin/messages/export${qs ? `?${qs}` : ''}`)
+    return request<any>('GET', `/user/messages/export${qs ? `?${qs}` : ''}`)
   },
   get: (id: string) => request<any>('GET', `/user/messages/${id}`),
   retry: (id: string) => request<any>('POST', `/admin/messages/${id}/retry`),
   delete: (id: string) => request<any>('DELETE', `/admin/messages/${id}`),
   batchDelete: (ids: string[]) => request<{ deleted: number; deleted_push_messages: number }>('POST', '/admin/messages/batch-delete', { ids }),
-  deleteAll: () => request<{ deleted_messages: number; deleted_push_messages: number }>('DELETE', '/admin/messages/all'),
+  deleteAll: () => request<{ deleted_messages: number; deleted_push_messages: number }>('DELETE', '/user/messages/all'),
 }
 
 // ── Users (admin only) ──
@@ -238,6 +241,19 @@ export const attachmentsApi = {
     }
 
     return await response.json()
+  },
+  download: async (id: string): Promise<Blob> => {
+    const token = getToken()
+    const response = await fetch(`${BASE_URL}/user/attachments/${id}/download`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    if (response.status === 401) {
+      clearToken()
+      window.location.href = '/login'
+      throw new Error('Unauthorized')
+    }
+    if (!response.ok) throw new Error(`Download failed (${response.status})`)
+    return await response.blob()
   },
 }
 

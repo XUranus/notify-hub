@@ -19,6 +19,9 @@ class TopicGroupingTest {
         id: String,
         topicId: String? = null,
         topicName: String? = null,
+        topicDisplayName: String? = null,
+        topicDescription: String? = null,
+        topicIcon: String? = null,
         receivedAt: String = "2026-07-05 13:00:00",
     ) = LocalMessage(
         id = id,
@@ -28,6 +31,9 @@ class TopicGroupingTest {
         receivedAt = receivedAt,
         topicId = topicId,
         topicName = topicName,
+        topicDisplayName = topicDisplayName,
+        topicDescription = topicDescription,
+        topicIcon = topicIcon,
     )
 
     @Test
@@ -86,6 +92,55 @@ class TopicGroupingTest {
             "a real topic should precede the __no_topic__ group",
             groups.first().topicId != null
         )
+    }
+
+    @Test
+    fun `an older non-empty icon fills in when the newest message lacks one`() {
+        val groups = groupByTopic(
+            listOf(
+                msg("new", topicId = "t1", topicName = "Alpha", receivedAt = "2026-07-05 12:00:00"),
+                msg(
+                    "old", topicId = "t1", topicName = "Alpha",
+                    topicIcon = "data:image/png;base64,AAA",
+                    receivedAt = "2026-07-05 10:00:00",
+                ),
+            )
+        )
+        assertEquals("data:image/png;base64,AAA", groups.first { it.key == "t1" }.topicIcon)
+    }
+
+    @Test
+    fun `the newest message icon still wins when it is present`() {
+        val groups = groupByTopic(
+            listOf(
+                msg(
+                    "new", topicId = "t1", topicIcon = "data:image/png;base64,NEW",
+                    receivedAt = "2026-07-05 12:00:00",
+                ),
+                msg(
+                    "old", topicId = "t1", topicIcon = "data:image/png;base64,OLD",
+                    receivedAt = "2026-07-05 10:00:00",
+                ),
+            )
+        )
+        assertEquals("data:image/png;base64,NEW", groups.first { it.key == "t1" }.topicIcon)
+    }
+
+    @Test
+    fun `older metadata fills in blank fields on the newest message`() {
+        val groups = groupByTopic(
+            listOf(
+                msg("new", topicId = "t1", topicDisplayName = " ", receivedAt = "2026-07-05 12:00:00"),
+                msg(
+                    "old", topicId = "t1", topicName = "alpha", topicDisplayName = "Alpha",
+                    topicDescription = "desc", receivedAt = "2026-07-05 10:00:00",
+                ),
+            )
+        )
+        val group = groups.first { it.key == "t1" }
+        assertEquals("alpha", group.topicName)
+        assertEquals("Alpha", group.topicDisplayName)
+        assertEquals("desc", group.topicDescription)
     }
 
     @Test

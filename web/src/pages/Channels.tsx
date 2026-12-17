@@ -56,6 +56,16 @@ const emptyFormData = {
   password: '',
   fromAddress: '',
   fromName: '',
+  smsProvider: 'twilio',
+  accountSid: '',
+  authToken: '',
+  fromNumber: '',
+  accessKeyId: '',
+  accessKeySecret: '',
+  secretId: '',
+  secretKey: '',
+  sdkAppId: '',
+  smsSignName: '',
 }
 
 /* ── Main component ── */
@@ -169,6 +179,21 @@ export default function Channels() {
       } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.fromAddress)) {
         newErrors.fromAddress = t('channels.errFromInvalid')
       }
+    } else if (formData.type === 'sms') {
+      if (formData.smsProvider === 'twilio') {
+        if (!formData.accountSid.trim()) newErrors.accountSid = 'Account SID is required'
+        if (!editingId && !formData.authToken.trim()) newErrors.authToken = 'Auth Token is required'
+        if (!formData.fromNumber.trim()) newErrors.fromNumber = 'From number is required'
+      } else if (formData.smsProvider === 'aliyun') {
+        if (!formData.accessKeyId.trim()) newErrors.accessKeyId = 'Access Key ID is required'
+        if (!editingId && !formData.accessKeySecret.trim()) newErrors.accessKeySecret = 'Access Key Secret is required'
+        if (!formData.smsSignName.trim()) newErrors.smsSignName = 'Sign name is required'
+      } else if (formData.smsProvider === 'tencent') {
+        if (!formData.secretId.trim()) newErrors.secretId = 'Secret ID is required'
+        if (!editingId && !formData.secretKey.trim()) newErrors.secretKey = 'Secret Key is required'
+        if (!formData.sdkAppId.trim()) newErrors.sdkAppId = 'SDK App ID is required'
+        if (!formData.smsSignName.trim()) newErrors.smsSignName = 'Sign name is required'
+      }
     }
     setErrors(newErrors)
     return Object.keys(newErrors).length === 0
@@ -186,6 +211,26 @@ export default function Channels() {
         fromName: formData.fromName,
       })
       if (formData.password) config.password = formData.password
+    } else if (formData.type === 'sms') {
+      config.provider = formData.smsProvider
+      if (formData.smsProvider === 'twilio') {
+        Object.assign(config, {
+          accountSid: formData.accountSid,
+          fromNumber: formData.fromNumber,
+        })
+        if (formData.authToken) config.authToken = formData.authToken
+      } else if (formData.smsProvider === 'aliyun') {
+        config.accessKeyId = formData.accessKeyId
+        config.signName = formData.smsSignName
+        if (formData.accessKeySecret) config.accessKeySecret = formData.accessKeySecret
+      } else if (formData.smsProvider === 'tencent') {
+        Object.assign(config, {
+          secretId: formData.secretId,
+          sdkAppId: formData.sdkAppId,
+          signName: formData.smsSignName,
+        })
+        if (formData.secretKey) config.secretKey = formData.secretKey
+      }
     }
     return config
   }
@@ -196,7 +241,7 @@ export default function Channels() {
     setApiError('')
     resetTest()
     const config = buildConfig()
-    const result = await channelsApi.testConfig(formData.type, config)
+    const result = await channelsApi.testConfig(formData.type, config, editingId || undefined)
     setTestingConfig(false)
     if (result.success && result.data) {
       setTestResult({ connected: result.data.success })
@@ -237,6 +282,7 @@ export default function Channels() {
   const handleEdit = (ch: Channel) => {
     setEditingId(ch.id)
     setFormData({
+      ...emptyFormData,
       type: ch.type,
       name: ch.name,
       host: String(ch.config.host || ''),
@@ -246,6 +292,16 @@ export default function Channels() {
       password: '',
       fromAddress: String(ch.config.fromAddress || ''),
       fromName: String(ch.config.fromName || ''),
+      smsProvider: String(ch.config.provider || 'twilio'),
+      accountSid: String(ch.config.accountSid || ''),
+      authToken: '',
+      fromNumber: String(ch.config.fromNumber || ''),
+      accessKeyId: String(ch.config.accessKeyId || ''),
+      accessKeySecret: '',
+      secretId: String(ch.config.secretId || ''),
+      secretKey: '',
+      sdkAppId: String(ch.config.sdkAppId || ''),
+      smsSignName: String(ch.config.signName || ''),
     })
     const matched = smtpPresets.find((p) => p.host === ch.config.host)
     setSelectedPreset(matched?.id || 'custom')

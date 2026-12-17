@@ -26,6 +26,16 @@ interface FormData {
   password: string
   fromAddress: string
   fromName: string
+  smsProvider: string
+  accountSid: string
+  authToken: string
+  fromNumber: string
+  accessKeyId: string
+  accessKeySecret: string
+  secretId: string
+  secretKey: string
+  sdkAppId: string
+  smsSignName: string
 }
 
 interface TestResult {
@@ -196,6 +206,88 @@ export function ChannelFormDialog({
                 </div>
               </div>
             </>
+          )}
+          {formData.type === 'sms' && (
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <Label>Provider</Label>
+                <select
+                  className="w-full h-10 rounded-md border border-input bg-background px-3 text-sm"
+                  value={formData.smsProvider}
+                  onChange={(e) => {
+                    setFormData({ ...formData, smsProvider: e.target.value })
+                    setErrors({})
+                    onResetTest()
+                  }}
+                >
+                  <option value="twilio">Twilio</option>
+                  <option value="aliyun">Aliyun</option>
+                  <option value="tencent">Tencent Cloud</option>
+                </select>
+              </div>
+              {formData.smsProvider === 'twilio' && (
+                <div className="grid grid-cols-1 gap-4">
+                  <div className="space-y-2">
+                    <Label>Account SID</Label>
+                    <Input value={formData.accountSid} onChange={(e) => { setFormData({ ...formData, accountSid: e.target.value }); setErrors((p) => ({ ...p, accountSid: '' })); onResetTest() }} />
+                    {errors.accountSid && <p className="text-xs text-destructive">{errors.accountSid}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Auth Token {editingId && <span className="text-xs text-muted-foreground">(leave blank to keep)</span>}</Label>
+                    <Input type="password" value={formData.authToken} onChange={(e) => { setFormData({ ...formData, authToken: e.target.value }); setErrors((p) => ({ ...p, authToken: '' })); onResetTest() }} />
+                    {errors.authToken && <p className="text-xs text-destructive">{errors.authToken}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>From Number</Label>
+                    <Input value={formData.fromNumber} onChange={(e) => { setFormData({ ...formData, fromNumber: e.target.value }); setErrors((p) => ({ ...p, fromNumber: '' })); onResetTest() }} placeholder="+15551234567" />
+                    {errors.fromNumber && <p className="text-xs text-destructive">{errors.fromNumber}</p>}
+                  </div>
+                </div>
+              )}
+              {formData.smsProvider === 'aliyun' && (
+                <div className="grid grid-cols-1 gap-4">
+                  <div className="space-y-2">
+                    <Label>Access Key ID</Label>
+                    <Input value={formData.accessKeyId} onChange={(e) => { setFormData({ ...formData, accessKeyId: e.target.value }); setErrors((p) => ({ ...p, accessKeyId: '' })); onResetTest() }} />
+                    {errors.accessKeyId && <p className="text-xs text-destructive">{errors.accessKeyId}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Access Key Secret {editingId && <span className="text-xs text-muted-foreground">(leave blank to keep)</span>}</Label>
+                    <Input type="password" value={formData.accessKeySecret} onChange={(e) => { setFormData({ ...formData, accessKeySecret: e.target.value }); setErrors((p) => ({ ...p, accessKeySecret: '' })); onResetTest() }} />
+                    {errors.accessKeySecret && <p className="text-xs text-destructive">{errors.accessKeySecret}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Sign Name</Label>
+                    <Input value={formData.smsSignName} onChange={(e) => { setFormData({ ...formData, smsSignName: e.target.value }); setErrors((p) => ({ ...p, smsSignName: '' })); onResetTest() }} />
+                    {errors.smsSignName && <p className="text-xs text-destructive">{errors.smsSignName}</p>}
+                  </div>
+                </div>
+              )}
+              {formData.smsProvider === 'tencent' && (
+                <div className="grid grid-cols-1 gap-4">
+                  <div className="space-y-2">
+                    <Label>Secret ID</Label>
+                    <Input value={formData.secretId} onChange={(e) => { setFormData({ ...formData, secretId: e.target.value }); setErrors((p) => ({ ...p, secretId: '' })); onResetTest() }} />
+                    {errors.secretId && <p className="text-xs text-destructive">{errors.secretId}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Secret Key {editingId && <span className="text-xs text-muted-foreground">(leave blank to keep)</span>}</Label>
+                    <Input type="password" value={formData.secretKey} onChange={(e) => { setFormData({ ...formData, secretKey: e.target.value }); setErrors((p) => ({ ...p, secretKey: '' })); onResetTest() }} />
+                    {errors.secretKey && <p className="text-xs text-destructive">{errors.secretKey}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>SDK App ID</Label>
+                    <Input value={formData.sdkAppId} onChange={(e) => { setFormData({ ...formData, sdkAppId: e.target.value }); setErrors((p) => ({ ...p, sdkAppId: '' })); onResetTest() }} />
+                    {errors.sdkAppId && <p className="text-xs text-destructive">{errors.sdkAppId}</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Sign Name</Label>
+                    <Input value={formData.smsSignName} onChange={(e) => { setFormData({ ...formData, smsSignName: e.target.value }); setErrors((p) => ({ ...p, smsSignName: '' })); onResetTest() }} />
+                    {errors.smsSignName && <p className="text-xs text-destructive">{errors.smsSignName}</p>}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
           {testResult && (
             <div className={`rounded-md border px-4 py-3 text-sm flex items-center gap-2 ${

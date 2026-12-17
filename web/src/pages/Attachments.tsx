@@ -70,6 +70,8 @@ export default function Attachments() {
   const [dragOver, setDragOver] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [preview, setPreview] = useState<Attachment | null>(null)
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null)
+  const [previewError, setPreviewError] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
@@ -144,14 +146,44 @@ export default function Attachments() {
     }
   }
 
-  const handleDownload = (att: Attachment) => {
-    const a = document.createElement('a')
-    a.href = att.url
-    a.download = att.originalName
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
+  const handleDownload = async (att: Attachment) => {
+    try {
+      const blob = await attachmentsApi.download(att.id)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = att.originalName
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed')
+    }
   }
+
+  useEffect(() => {
+    if (!preview) {
+      setPreviewBlobUrl(null)
+      setPreviewError('')
+      return
+    }
+    let cancelled = false
+    let objectUrl: string | null = null
+    setPreviewBlobUrl(null)
+    setPreviewError('')
+    attachmentsApi.download(preview.id).then((blob) => {
+      if (cancelled) return
+      objectUrl = URL.createObjectURL(blob)
+      setPreviewBlobUrl(objectUrl)
+    }).catch((err) => {
+      if (!cancelled) setPreviewError(err instanceof Error ? err.message : 'Failed to load preview')
+    })
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [preview])
 
   const toggleSelect = (id: string) => {
     setSelected(prev => {
@@ -477,15 +509,19 @@ export default function Attachments() {
               </Button>
             </div>
             <div className="flex-1 overflow-auto p-4">
-              {preview.mimeType.startsWith('image/') ? (
+              {previewError ? (
+                <div className="text-sm text-destructive text-center py-8">{previewError}</div>
+              ) : !previewBlobUrl ? (
+                <div className="text-sm text-muted-foreground text-center py-8">Loading preview...</div>
+              ) : preview.mimeType.startsWith('image/') ? (
                 <img
-                  src={preview.url.startsWith('http') ? preview.url : window.location.origin + preview.url}
+                  src={previewBlobUrl}
                   alt={preview.originalName}
                   className="max-w-full max-h-[70vh] object-contain mx-auto rounded-md"
                 />
               ) : preview.mimeType.includes('pdf') ? (
                 <iframe
-                  src={preview.url.startsWith('http') ? preview.url : window.location.origin + preview.url}
+                  src={previewBlobUrl}
                   title={preview.originalName}
                   className="w-full h-[75vh] rounded-md border-0"
                 />

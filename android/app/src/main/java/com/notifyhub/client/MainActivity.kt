@@ -225,6 +225,11 @@ class MainActivity : ComponentActivity() {
                                     pollService?.switchAccount()
                                     val stopIntent = Intent(this@MainActivity, PollService::class.java).apply { action = PollService.ACTION_STOP }
                                     startService(stopIntent)
+                                    reconnectJob?.cancel()
+                                    if (bound) {
+                                        try { unbindService(connection) } catch (e: Exception) { AppLogger.w(TAG, "unbindService failed on logout: ${e.message}") }
+                                        bound = false
+                                    }
                                     pollService = null
                                     showSettings = false
                                     configured = false

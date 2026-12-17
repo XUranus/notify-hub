@@ -295,6 +295,31 @@ class ApiClient(private val serverUrl: String, private val jwtToken: String) {
         }
     }
 
+    /** List server topics so older local messages can be repaired with current metadata/icons. */
+    fun getTopics(): List<TopicInfo> {
+        val request = Request.Builder()
+            .url("${serverUrl.trimEnd('/')}/api/user/topics?limit=200")
+            .get()
+            .header("Authorization", "Bearer $jwtToken")
+            .build()
+
+        return try {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    AppLogger.w(TAG, "List topics failed: ${resp.code}")
+                    return emptyList()
+                }
+                val body = resp.body?.string() ?: return emptyList()
+                val type = object : TypeToken<ApiResponse<List<TopicInfo>>>() {}.type
+                val apiResp: ApiResponse<List<TopicInfo>> = gson.fromJson(body, type)
+                apiResp.data ?: emptyList()
+            }
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "List topics error", e)
+            emptyList()
+        }
+    }
+
     /**
      * Acknowledge messages on the server so they won't be re-delivered via poll.
      *

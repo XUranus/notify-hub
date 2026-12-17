@@ -12,6 +12,9 @@ pub enum AppError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("bad request: {0}")]
     BadRequest(String),
 
@@ -49,6 +52,9 @@ impl axum::response::IntoResponse for AppError {
             AppError::NotFound(m) => (axum::http::StatusCode::NOT_FOUND, m.clone()),
             AppError::Unauthorized(m) => (axum::http::StatusCode::UNAUTHORIZED, m.clone()),
             AppError::Forbidden(m) => (axum::http::StatusCode::FORBIDDEN, m.clone()),
+            AppError::TooManyRequests(m) => {
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, m.clone())
+            }
             AppError::BadRequest(m) => (axum::http::StatusCode::BAD_REQUEST, m.clone()),
             AppError::Conflict(m) => (axum::http::StatusCode::CONFLICT, m.clone()),
             AppError::Validation(m) => {

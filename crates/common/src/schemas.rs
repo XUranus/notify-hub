@@ -142,6 +142,8 @@ pub struct UpdateChannelRequest {
 pub struct TestChannelConfigRequest {
     #[serde(rename = "type")]
     pub channel_type: ChannelType,
+    #[serde(default)]
+    pub id: Option<String>,
     pub config: serde_json::Value,
 }
 

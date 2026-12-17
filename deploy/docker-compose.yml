@@ -31,7 +31,7 @@ services:
       - PORT=9527
       - HOST=0.0.0.0
       - DATA_DIR=/app/data
-      - JWT_SECRET=${JWT_SECRET:-xuranus12345678}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set in .env}
       # FCM HTTP v1 service account, mounted via DB_PATH. Unset/absent disables FCM.
       - FCM_SERVICE_ACCOUNT_PATH=${FCM_SERVICE_ACCOUNT_PATH:-/app/data/fcm-service-account.json}
       - RUST_LOG=${RUST_LOG:-info}

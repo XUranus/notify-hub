@@ -113,7 +113,7 @@ export function SettingsModal({ app }: Props) {
   }
 
   const handleTestSend = async () => {
-    try { if (!cfg) return; await invoke('send_message', { msg: { channel: 'push', title: 'Test', body: 'Hello from Tools', clientUuid: cfg.client.uuid } }); showToast(T.composeSent, 'success') } catch (e) { showToast(`${T.error}: ${e}`, 'error') }
+    try { if (!cfg) return; await invoke('send_message', { channel: 'push', to: cfg.client.uuid, subject: 'Test', body: 'Hello from Tools' }); showToast(T.composeSent, 'success') } catch (e) { showToast(`${T.error}: ${e}`, 'error') }
   }
 
   return (

@@ -38,7 +38,7 @@ async fn get_quota(
     let max_total_size = if is_admin {
         None
     } else {
-        Some(read_size_setting(&state.pool, "max_upload_size_mb", 100).await)
+        Some(read_size_setting(&state.pool, "attachment_max_total_size", 10 * 1024 * 1024).await)
     };
     let max_file_size = if is_admin {
         None
@@ -60,8 +60,9 @@ async fn get_quota(
     })))
 }
 
-/// Read a byte-size system setting. `max_upload_size_mb` is stored in megabytes and
-/// `attachment_max_file_size` in bytes, hence the separate multiplier.
+/// Read a byte-size system setting. `attachment_max_file_size` and
+/// `attachment_max_total_size` are stored in bytes; older deployments may still have the
+/// legacy `*_mb` suffix, which is multiplied by 1 MiB for compatibility.
 async fn read_size_setting(
     pool: &sqlx::SqlitePool,
     key: &str,
@@ -126,7 +127,7 @@ async fn upload_file(
         let limit = if is_admin {
             i64::MAX
         } else {
-            read_size_setting(&state.pool, "max_upload_size_mb", 100).await
+            read_size_setting(&state.pool, "attachment_max_total_size", 10 * 1024 * 1024).await
         };
 
         if used.0 + data.len() as i64 > limit {
@@ -148,10 +149,25 @@ async fn upload_file(
         let now = chrono::Utc::now().timestamp();
         let url = format!("/uploads/{}/{}", user_id, stored_name);
 
+        // Apply the user's attachment expiration policy. 0 means never expire; expired rows are
+        // removed by the cleanup worker, which now has an expires_at value to act on.
+        let expiry_days: i64 = sqlx::query_scalar(
+            "SELECT attachment_expiration FROM user_settings WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .unwrap_or(30);
+        let expires_at = if expiry_days > 0 {
+            Some(now + expiry_days * 86400)
+        } else {
+            None
+        };
+
         // Save to database
         sqlx::query(
-            r#"INSERT INTO attachments (id, user_id, filename, original_name, mime_type, size, url, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#
+            r#"INSERT INTO attachments (id, user_id, filename, original_name, mime_type, size, url, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#
         )
         .bind(&id)
         .bind(user_id)
@@ -161,6 +177,7 @@ async fn upload_file(
         .bind(data.len() as i64)
         .bind(&url)
         .bind(now)
+        .bind(expires_at)
         .execute(&state.pool)
         .await?;
 

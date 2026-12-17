@@ -1,7 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Toaster } from 'sonner'
-import { isAuthenticated } from '@/lib/api'
+import { isAuthenticated, isAdmin } from '@/lib/api'
 import { I18nProvider } from '@/lib/i18n'
 import { ThemeProvider } from '@/lib/theme'
 import AdminLayout from '@/layouts/AdminLayout'
@@ -26,6 +26,12 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>
 }
 
+function AdminRoute({ children }: { children: React.ReactNode }) {
+  if (!isAuthenticated()) return <Navigate to="/login" replace />
+  if (!isAdmin()) return <Navigate to="/" replace />
+  return <>{children}</>
+}
+
 export default function App() {
   return (
     <I18nProvider>
@@ -44,14 +50,14 @@ export default function App() {
                 }
               >
                 <Route index element={<Dashboard />} />
-                <Route path="channels" element={<Channels />} />
+                <Route path="channels" element={<AdminRoute><Channels /></AdminRoute>} />
                 <Route path="messages" element={<Messages />} />
-                <Route path="templates" element={<Templates />} />
+                <Route path="templates" element={<AdminRoute><Templates /></AdminRoute>} />
                 <Route path="tokens" element={<Tokens />} />
                 <Route path="attachments" element={<Attachments />} />
                 <Route path="topics" element={<Topics />} />
                 <Route path="settings" element={<Settings />} />
-                <Route path="admin" element={<Admin />} />
+                <Route path="admin" element={<AdminRoute><Admin /></AdminRoute>} />
               </Route>
             </Routes>
             <Toaster position="bottom-center" richColors />

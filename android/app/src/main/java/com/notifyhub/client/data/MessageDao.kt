@@ -61,6 +61,18 @@ interface MessageDao {
     @Update
     suspend fun updateAll(messages: List<MessageEntity>)
 
+    @Query(
+        "UPDATE messages SET topic_name = :name, topic_display_name = :displayName, " +
+            "topic_description = :description, topic_icon = :icon WHERE topic_id = :topicId"
+    )
+    suspend fun updateTopicMetadata(
+        topicId: String,
+        name: String?,
+        displayName: String?,
+        description: String?,
+        icon: String?,
+    )
+
     @Query("SELECT * FROM messages WHERE id IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<MessageEntity>
 

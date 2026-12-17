@@ -69,7 +69,7 @@ Environment variables (edit `.env`):
 |----------|---------|-------------|
 | `NGINX_PORT` | `80` | Public-facing port (nginx) |
 | `DB_PATH` | `/opt/notifyhub/data` | Data directory on host (database, uploads, attachments) |
-| `JWT_SECRET` | *(auto-generated)* | Secret for signing JWT tokens. **Must set explicitly for production.** |
+| `JWT_SECRET` | *(required)* | Secret for signing JWT tokens. Compose refuses to start without an explicit value. |
 
 ## Configuration Reference
 
@@ -78,7 +78,7 @@ Environment variables (edit `.env`):
 | Item | File | What to Change |
 |------|------|----------------|
 | **Public port** | `.env` | `NGINX_PORT` — the only exposed port. Default `80`, change to `8080`, `443`, etc. as needed |
-| **JWT secret** | `.env` | `JWT_SECRET` — **required for production**. Set a strong random string. Auto-generated if omitted (not safe for multi-instance) |
+| **JWT secret** | `.env` | `JWT_SECRET` — **required**. Set a strong random string (e.g. `openssl rand -hex 32`). |
 | **Data storage path** | `.env` | `DB_PATH` — host directory for database, uploads, attachments. Default `/opt/notifyhub/data` |
 | **Domain name** | `nginx.conf` | `server_name` — change from `_` (match all) to your actual domain (e.g. `notify.example.com`) |
 | **Firewall** | VPS provider | Open `NGINX_PORT` in your firewall / security group |
@@ -91,7 +91,7 @@ Environment variables (edit `.env`):
 | Backend internal port | `9527` | Not exposed. Nginx proxies to it via Docker network |
 | API proxy | `/api/*` → `backend:9527` | Handled by Docker internal DNS |
 | WebSocket proxy | `/ws` → `backend:9527` | Upgrade headers + 24h timeout configured |
-| Uploaded files proxy | `/uploads/*` → `backend:9527` | 7-day cache |
+| Uploaded files proxy | `/uploads/*` → `backend:9527` | Cache headers controlled by backend (private for tokenized URLs) |
 | Static asset caching | JS/CSS/images 30 days | `Cache-Control: public, immutable` |
 | Gzip compression | Enabled | Text, JSON, JS, CSS, SVG |
 | Health checks | 30s interval, 3 retries | Both nginx and backend have health checks |

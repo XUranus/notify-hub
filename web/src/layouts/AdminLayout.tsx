@@ -26,9 +26,9 @@ export default function AdminLayout() {
 
   const navItems = [
     { href: '/', label: t('nav.dashboard'), icon: LayoutDashboard },
-    { href: '/channels', label: t('nav.channels'), icon: Radio },
+    ...(admin ? [{ href: '/channels', label: t('nav.channels'), icon: Radio }] : []),
     { href: '/messages', label: t('nav.messages'), icon: MessageSquare },
-    { href: '/templates', label: t('nav.templates'), icon: FileText },
+    ...(admin ? [{ href: '/templates', label: t('nav.templates'), icon: FileText }] : []),
     { href: '/tokens', label: t('nav.tokens'), icon: Key },
     { href: '/topics', label: t('nav.topics'), icon: Tags },
     { href: '/attachments', label: t('nav.attachments'), icon: Paperclip },

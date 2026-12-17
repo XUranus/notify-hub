@@ -35,7 +35,7 @@ async fn list_attachments(
     let user_id = auth.user_id()?;
 
     let page = params.page.unwrap_or(1).max(1);
-    let page_size = params.page_size.unwrap_or(50).min(500);
+    let page_size = params.page_size.unwrap_or(50).clamp(1, 500);
     let offset = (page - 1) * page_size;
 
     let total: (i64,) = if is_admin {

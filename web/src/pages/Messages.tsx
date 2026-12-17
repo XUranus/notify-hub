@@ -184,11 +184,13 @@ export default function Messages() {
   const [visibleCols, setVisibleCols] = useState<Set<ColumnKey>>(new Set(ALL_COLUMNS.filter((c) => !['tags', 'priority', 'format', 'topic', 'retries', 'duration'].includes(c))))
   const [showColPicker, setShowColPicker] = useState(false)
   const [copiedField, setCopiedField] = useState<string | null>(null)
+  const pendingDeletes = useRef<Map<string, { timer: number; cancelled: boolean }>>(new Map())
   const colPickerRef = useRef<HTMLDivElement>(null)
   const pageRef = useRef(page)
   const statusFilterRef = useRef(statusFilter)
   const searchRef = useRef(search)
   const dateFilterRef = useRef(dateFilter)
+  const channelFilterRef = useRef(channelFilter)
 
   // Click outside or Escape to close column picker
   useEffect(() => {
@@ -253,15 +255,10 @@ export default function Messages() {
     return () => { cancelled = true }
   }, [selectedMsg?.topicId])
 
-  const channelTypes = useMemo(() => {
-    const types = new Set(messages.map((m) => m.channelType))
-    return Array.from(types).sort()
-  }, [messages])
+  const channelTypes = ['email', 'sms', 'push']
 
-  const filteredMessages = useMemo(() => {
-    if (!channelFilter) return messages
-    return messages.filter((m) => m.channelType === channelFilter)
-  }, [messages, channelFilter])
+  // Filtering happens server-side so pagination and total counts stay truthful.
+  const filteredMessages = messages
 
   const allSelected = filteredMessages.length > 0 && filteredMessages.every((m) => selectedIds.has(m.id))
   const someSelected = filteredMessages.some((m) => selectedIds.has(m.id))
@@ -273,6 +270,7 @@ export default function Messages() {
   useEffect(() => { statusFilterRef.current = statusFilter }, [statusFilter])
   useEffect(() => { searchRef.current = search }, [search])
   useEffect(() => { dateFilterRef.current = dateFilter }, [dateFilter])
+  useEffect(() => { channelFilterRef.current = channelFilter }, [channelFilter])
 
   // Debounce typing so each keystroke does not hit the list endpoint.
   useEffect(() => {
@@ -291,6 +289,7 @@ export default function Messages() {
       page: pageRef.current,
       pageSize: 20,
       status: statusFilterRef.current || undefined,
+      channel: channelFilterRef.current || undefined,
       search: searchRef.current || undefined,
       from: range.from,
       to: range.to,
@@ -306,7 +305,7 @@ export default function Messages() {
     }).finally(() => setLoading(false))
   }
 
-  useEffect(() => { load() }, [page, statusFilter, search, dateFilter])
+  useEffect(() => { load() }, [page, statusFilter, search, dateFilter, channelFilter])
 
   // A selection only applies to the rows currently on screen.
   useEffect(() => {
@@ -324,6 +323,21 @@ export default function Messages() {
     load()
   }
 
+  const commitDelete = (id: string) => {
+    const entry = pendingDeletes.current.get(id)
+    if (!entry || entry.cancelled) return
+    pendingDeletes.current.delete(id)
+    messagesApi.delete(id).then((res) => {
+      if (!res.success) {
+        toast.error(res.error || 'Failed to delete message')
+        load()
+      }
+    }).catch((err) => {
+      toast.error(err?.message || 'Failed to delete message')
+      load()
+    })
+  }
+
   const handleDelete = async (id: string) => {
     // Save the message for potential undo
     const msg = messages.find((m) => m.id === id)
@@ -332,12 +346,19 @@ export default function Messages() {
     // Optimistic update: remove from UI immediately
     setMessages((prev) => prev.filter((m) => m.id !== id))
 
-    // Show toast with undo button
+    // Defer the server delete until the undo window expires. The old onAutoClose/onDismiss
+    // callbacks deleted regardless of Undo, so "Undo" was only a visual illusion.
+    const entry = { timer: 0, cancelled: false }
+    entry.timer = window.setTimeout(() => commitDelete(id), 5000)
+    pendingDeletes.current.set(id, entry)
+
     toast.success(t('messages.deleted'), {
       action: {
         label: t('messages.undo'),
         onClick: () => {
-          // Restore the message in UI
+          entry.cancelled = true
+          clearTimeout(entry.timer)
+          pendingDeletes.current.delete(id)
           setMessages((prev) => {
             const next = [...prev, msg]
             next.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
@@ -346,14 +367,8 @@ export default function Messages() {
         },
       },
       duration: 5000,
-      onAutoClose: () => {
-        // Actually delete from server when toast closes
-        messagesApi.delete(id).catch(() => {})
-      },
-      onDismiss: () => {
-        // Also delete if manually dismissed
-        messagesApi.delete(id).catch(() => {})
-      },
+      onAutoClose: () => commitDelete(id),
+      onDismiss: () => commitDelete(id),
     })
   }
 
@@ -406,7 +421,10 @@ export default function Messages() {
       try {
         const res = await messagesApi.deleteAll()
         if (res.success) {
+          setSelectedIds(new Set())
           load()
+        } else {
+          toast.error(res.error || 'Failed to clear messages')
         }
       } finally {
         setClearing(false)
@@ -417,7 +435,14 @@ export default function Messages() {
   const handleExport = async (format: 'json' | 'csv' | 'xml') => {
     setExporting(true)
     try {
-      const res = await messagesApi.export({ status: statusFilter || undefined })
+      const range = dayRange(dateFilter)
+      const res = await messagesApi.export({
+        status: statusFilter || undefined,
+        channel: channelFilter || undefined,
+        search: search || undefined,
+        from: range.from,
+        to: range.to,
+      })
       if (res.success && res.data) {
         const data = res.data as Message[]
         const ts = new Date().toISOString().slice(0, 19).replace(/[:-]/g, '')
@@ -430,6 +455,8 @@ export default function Messages() {
         } else {
           downloadFile(toXml(data), `${filename}.xml`, 'application/xml')
         }
+      } else {
+        toast.error(res.error || 'Failed to export messages')
       }
     } finally {
       setExporting(false)

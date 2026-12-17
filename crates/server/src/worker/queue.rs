@@ -149,13 +149,9 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
         match result {
             Ok(send_result) => {
                 if send_result.success {
-                    sqlx::query("UPDATE messages SET status = 'sent', sent_at = ?, claimed_at = NULL WHERE id = ?")
-                        .bind(now)
-                        .bind(&id)
-                        .execute(pool)
-                        .await?;
-
-                    // Create push messages for connected clients + send FCM
+                    // Materialize push delivery rows before marking the source message sent.
+                    // The old order committed 'sent' first: a crash before create_push_messages
+                    // left a terminal message with no push rows, which no retry could recover.
                     if channel_type == ChannelType::Push {
                         create_push_messages(
                             pool, push_state, config, &id, user_id_val, &to_address,
@@ -163,6 +159,12 @@ async fn process_batch(pool: &SqlitePool, config: &Config, push_state: &PushStat
                             &topic_id, &level, priority, created_at,
                         ).await;
                     }
+
+                    sqlx::query("UPDATE messages SET status = 'sent', sent_at = ?, claimed_at = NULL WHERE id = ?")
+                        .bind(now)
+                        .bind(&id)
+                        .execute(pool)
+                        .await?;
 
                     // Check if user has "don't keep messages" policy (-1)
                     if user_id_val > 0 && has_no_retention_policy(pool, user_id_val).await {

@@ -32,34 +32,43 @@ export function QrPairingDialog({ open, onOpenChange, qrData, onRegistered }: Qr
     if (!open) setRegisteredClient(null)
   }, [open])
 
-  // Poll for new client registration while dialog is open
+  // Poll for new client registration while dialog is open. Wait for the baseline snapshot
+  // before polling: an unresolved snapshot made every existing client look newly registered,
+  // and the old heartbeat check flagged already-online clients as new as well.
   useEffect(() => {
     if (!open || registeredClient) return
+    let cancelled = false
+    let timer: ReturnType<typeof setInterval> | undefined
 
-    const knownUuidsRef = new Set<string>()
-    const openTime = Date.now()
-
-    // Snapshot existing clients
-    pushApi.listClients().then((res) => {
-      if (res.success && res.data) {
-        res.data.forEach((c: PushClient) => knownUuidsRef.add(c.uuid))
+    const startPolling = async () => {
+      let knownUuids: Set<string>
+      try {
+        const baseline = await pushApi.listClients()
+        if (cancelled) return
+        if (!baseline.success || !baseline.data) return
+        knownUuids = new Set(baseline.data.map((c: PushClient) => c.uuid))
+      } catch {
+        return
       }
-    })
 
-    const timer = setInterval(async () => {
-      const res = await pushApi.listClients()
-      if (!res.success || !res.data) return
-      const matchedClient = res.data.find((c: PushClient) =>
-        !knownUuidsRef.has(c.uuid) ||
-        (c.lastSeenAt && toDate(c.lastSeenAt).getTime() > openTime - 5000)
-      )
-      if (matchedClient) {
-        setRegisteredClient(matchedClient)
-        onRegistered(matchedClient, res.data)
-        clearInterval(timer)
-      }
-    }, 2000)
-    return () => clearInterval(timer)
+      timer = setInterval(async () => {
+        const res = await pushApi.listClients()
+        if (cancelled || !res.success || !res.data) return
+        const matchedClient = res.data.find((c: PushClient) => !knownUuids.has(c.uuid))
+        if (matchedClient) {
+          setRegisteredClient(matchedClient)
+          onRegistered(matchedClient, res.data)
+          if (timer) clearInterval(timer)
+          timer = undefined
+        }
+      }, 2000)
+    }
+    startPolling()
+
+    return () => {
+      cancelled = true
+      if (timer) clearInterval(timer)
+    }
   }, [open, registeredClient, onRegistered])
 
   const handleClose = () => {

@@ -10,6 +10,7 @@ use notifyhub_common::constants::ChannelType;
 
 use crate::auth::middleware::{AuthUser, require_admin};
 use crate::AppState;
+use validator::Validate;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -25,26 +26,53 @@ struct ChannelListParams {
     channel_type: Option<String>,
 }
 
-/// Mask sensitive fields in channel config (password, secret, key, token fields)
-fn mask_config(mut config: serde_json::Value) -> serde_json::Value {
-    if let Some(obj) = config.as_object_mut() {
-        for (key, value) in obj.iter_mut() {
-            let lower = key.to_lowercase();
-            if lower.contains("password") || lower.contains("secret")
-                || lower.contains("key") || lower.contains("token") {
-                if let Some(s) = value.as_str() {
-                    if s.len() > 4 {
-                        *value = serde_json::Value::String(
-                            format!("{}****", &s[..4])
-                        );
-                    } else {
-                        *value = serde_json::Value::String("****".to_string());
-                    }
+/// Mask sensitive fields in channel config (password, secret, key, token fields).
+/// Recurses into nested objects/arrays and truncates by characters, never by byte offset:
+/// `&s[..4]` panics when a multi-byte UTF-8 character crosses byte 4.
+fn mask_config(config: serde_json::Value) -> serde_json::Value {
+    fn is_secret_key(key: &str) -> bool {
+        let lower = key.to_lowercase();
+        lower.contains("password")
+            || lower.contains("secret")
+            || lower.contains("key")
+            || lower.contains("token")
+    }
+
+    fn mask_secret(value: &serde_json::Value) -> serde_json::Value {
+        match value.as_str() {
+            Some(s) => {
+                let prefix: String = s.chars().take(4).collect();
+                if s.chars().count() > 4 {
+                    serde_json::Value::String(format!("{prefix}****"))
+                } else {
+                    serde_json::Value::String("****".to_string())
                 }
             }
+            None => serde_json::Value::String("****".to_string()),
         }
     }
-    config
+
+    fn walk(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.into_iter()
+                    .map(|(key, value)| {
+                        if is_secret_key(&key) {
+                            (key, mask_secret(&value))
+                        } else {
+                            (key, walk(value))
+                        }
+                    })
+                    .collect(),
+            ),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(walk).collect())
+            }
+            other => other,
+        }
+    }
+
+    walk(config)
 }
 
 /// Whether a config value is a masked placeholder produced by `mask_config` (either "****"
@@ -135,6 +163,7 @@ async fn create_channel(
     Json(req): Json<CreateChannelRequest>,
 ) -> Result<Json<ApiResponse<Channel>>, AppError> {
     require_admin(&auth)?;
+    req.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
     // Check name uniqueness
     let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM channels WHERE name = ?")
@@ -251,13 +280,30 @@ async fn delete_channel(
 }
 
 async fn test_config(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     auth: AuthUser,
     Json(req): Json<TestChannelConfigRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
     require_admin(&auth)?;
 
-    let config_json = serde_json::to_string(&req.config)
+    // Editing an existing channel sends an optional password; merge against the stored config
+    // so testing/renaming a saved channel does not fail with an empty password.
+    let config = if let Some(ref id) = req.id {
+        let stored: Option<(String,)> = sqlx::query_as(
+            "SELECT config FROM channels WHERE id = ? AND type = ?",
+        )
+        .bind(id)
+        .bind(req.channel_type.as_str())
+        .fetch_optional(&state.pool)
+        .await?;
+        match stored.and_then(|(raw,)| serde_json::from_str::<serde_json::Value>(&raw).ok()) {
+            Some(stored_config) => merge_config(&stored_config, &req.config),
+            None => req.config.clone(),
+        }
+    } else {
+        req.config.clone()
+    };
+    let config_json = serde_json::to_string(&config)
         .map_err(|e| AppError::BadRequest(format!("invalid config: {e}")))?;
 
     match req.channel_type {
@@ -413,5 +459,21 @@ impl From<ChannelRow> for Channel {
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_config_handles_unicode_and_nested_secrets() {
+        let masked = mask_config(serde_json::json!({
+            "password": "密码密码123",
+            "nested": { "apiKey": "abcdef123456", "host": "smtp.example.com" }
+        }));
+        assert_eq!(masked["password"], "密码密码****");
+        assert_eq!(masked["nested"]["apiKey"], "abcd****");
+        assert_eq!(masked["nested"]["host"], "smtp.example.com");
     }
 }

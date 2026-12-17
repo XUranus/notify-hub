@@ -269,6 +269,21 @@ fun MainScreen(
     val hasError = !isConnected && !isOfflineMode && lastError != null
     var isMuted by remember { mutableStateOf(ConfigStore.isMuted(context)) }
 
+    // Backfill topic metadata/icons on existing local rows (older FCM payloads could drop
+    // topicIcon). The server topic is authoritative; runs on connect and credential changes.
+    LaunchedEffect(config.serverUrl, config.jwtToken, isConnected) {
+        if (!isConnected || config.serverUrl.isBlank() || config.jwtToken.isBlank()) return@LaunchedEffect
+        val topics = withContext(Dispatchers.IO) {
+            ApiClient(config.serverUrl, config.jwtToken).getTopics()
+        }
+        if (topics.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                try { MessageStore.applyTopicMetadata(context, topics) }
+                catch (e: Exception) { AppLogger.e("MainScreen", "Apply topic metadata failed", e) }
+            }
+        }
+    }
+
     // Connection timeout: show offline dialog after 5 seconds of connecting
     var connectionStartTime by remember { mutableStateOf(System.currentTimeMillis()) }
     var hasTimedOut by remember { mutableStateOf(false) }
@@ -337,6 +352,16 @@ fun MainScreen(
                     MessageFilter.FLAGGED -> msg.flagged
                 }
                 matchesSearch && matchesFilter
+            }
+        }
+    }
+    val visibleMessages by remember {
+        derivedStateOf {
+            val detailKey = topicDetailKey
+            if (detailKey != null) {
+                filtered.filter { (it.topicId ?: "__no_topic__") == detailKey }
+            } else {
+                filtered
             }
         }
     }
@@ -525,13 +550,13 @@ fun MainScreen(
                         // Derive the same test the icon uses, so the icon and the click can never
                         // disagree. Without the isNotEmpty guard, an emptied filter made the click
                         // "select all" on a list of zero and clear a live selection instead.
-                        val allSelected = selectedIds.size == filtered.size && filtered.isNotEmpty()
+                        val allSelected = selectedIds.size == visibleMessages.size && visibleMessages.isNotEmpty()
                         IconButton(onClick = {
                             if (allSelected) {
                                 selectedIds.clear()
                             } else {
                                 selectedIds.clear()
-                                selectedIds.addAll(filtered.map { it.id })
+                                selectedIds.addAll(visibleMessages.map { it.id })
                             }
                         }) {
                             Icon(
@@ -1117,9 +1142,7 @@ fun MainScreen(
                 }
             } else {
                 // ── Message List View (or topic detail messages) ──
-                val displayMessages = if (topicDetailKey != null) {
-                    filtered.filter { (it.topicId ?: "__no_topic__") == topicDetailKey }
-                } else filtered
+                val displayMessages = visibleMessages
 
                 LazyColumn(
                     state = listState,

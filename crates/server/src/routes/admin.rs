@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, State};
 use axum::routing::post;
@@ -8,6 +8,7 @@ use axum::Json;
 use notifyhub_common::error::AppError;
 use notifyhub_common::schemas::{LoginRequest, RegisterRequest, ChangePasswordRequest};
 use notifyhub_common::types::ApiResponse;
+use validator::Validate;
 use notifyhub_common::schemas::{LoginResponse, UserInfo};
 
 use crate::auth::jwt;
@@ -27,18 +28,32 @@ pub fn router() -> Router<AppState> {
         .route("/api/auth/change-password", post(change_password))
 }
 
-/// Client IP for rate-limiting. If a reverse proxy sets X-Forwarded-For we honour its first
-/// entry (the real client); otherwise we use the socket peer. The limiter keys on this
-/// address together with the submitted identifier, so an attacker cannot lock a victim out
-/// of their account from a different address.
+/// Whether the direct socket peer is a local reverse proxy we trust to set X-Forwarded-For.
+/// A public peer could send an arbitrary header directly and must not influence the limiter.
+fn is_trusted_proxy(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// Client IP for rate-limiting. `X-Forwarded-For` is only honored from loopback/private proxy
+/// peers, and the right-most entry is used: nginx's `$proxy_add_x_forwarded_for` appends the
+/// real peer address after any client-supplied values, so taking the first entry let a caller
+/// mint a new limiter key per request by sending a fake header.
 fn client_ip(addr: &SocketAddr, headers: &axum::http::HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| addr.ip().to_string())
+    if is_trusted_proxy(addr.ip()) {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit(',').next())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+    }
+    addr.ip().to_string()
 }
 
 /// Admin login with email + password
@@ -92,6 +107,8 @@ async fn register(
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<ApiResponse<LoginResponse>>, AppError> {
+    req.validate().map_err(|e| AppError::Validation(e.to_string()))?;
+
     // Check if email already exists
     let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE email = ?")
         .bind(&req.email)
@@ -181,6 +198,7 @@ async fn change_password(
     auth: AuthUser,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<Json<ApiResponse<()>>, AppError> {
+    req.validate().map_err(|e| AppError::Validation(e.to_string()))?;
     let user_id: i64 = auth.claims.sub.parse()
         .map_err(|_| AppError::BadRequest("invalid user id in token".into()))?;
 
@@ -199,11 +217,41 @@ async fn change_password(
     }
 
     let new_hash = password::hash_password(&req.new_password)?;
-    sqlx::query("UPDATE users SET password = ? WHERE id = ?")
+    let changed_at = chrono::Utc::now().timestamp();
+    sqlx::query("UPDATE users SET password = ?, password_changed_at = ? WHERE id = ?")
         .bind(&new_hash)
+        .bind(changed_at)
         .bind(user_id)
         .execute(&state.pool)
         .await?;
 
     Ok(Json(ApiResponse::success()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_forwarded_for(value: &str) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_str(value).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn forwarded_for_uses_rightmost_hop_from_trusted_proxy() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let headers = headers_with_forwarded_for("1.2.3.4, 203.0.113.9");
+        assert_eq!(client_ip(&peer, &headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn forwarded_for_is_ignored_from_public_peer() {
+        let peer: SocketAddr = "8.8.8.8:12345".parse().unwrap();
+        let headers = headers_with_forwarded_for("1.2.3.4");
+        assert_eq!(client_ip(&peer, &headers), "8.8.8.8");
+    }
 }

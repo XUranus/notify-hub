@@ -1,15 +1,12 @@
 package com.notifyhub.client.data
 
 import com.google.gson.Gson
-import com.notifyhub.client.Constants
 import com.google.gson.reflect.TypeToken
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
-import java.util.concurrent.TimeUnit
 
 /**
  * WebSocket client for real-time push notification delivery.
@@ -25,12 +22,6 @@ class WsClient(
     private val onClosed: () -> Unit,
     private val onAuthError: (() -> Unit)? = null,
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(Constants.CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS)
-        .pingInterval(Constants.WS_PING_INTERVAL_SECS, TimeUnit.SECONDS)
-        .build()
-
     private val gson = Gson()
     private var ws: WebSocket? = null
 
@@ -51,7 +42,7 @@ class WsClient(
             .header("Authorization", "Bearer $jwtToken")
             .build()
 
-        ws = client.newWebSocket(request, object : WebSocketListener() {
+        ws = HttpClients.ws.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 AppLogger.d(TAG, "WS connected")
                 onConnected()

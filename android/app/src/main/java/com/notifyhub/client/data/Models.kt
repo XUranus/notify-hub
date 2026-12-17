@@ -29,6 +29,14 @@ data class ApiResponse<T>(
     val data: T?
 )
 
+data class TopicInfo(
+    val id: String? = null,
+    val name: String? = null,
+    val displayName: String? = null,
+    val description: String? = null,
+    val icon: String? = null,
+)
+
 data class LocalMessage(
     val id: String,
     val title: String,

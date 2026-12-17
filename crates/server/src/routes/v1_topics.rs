@@ -96,10 +96,13 @@ async fn create_topic(
 
     let (display_name, description, icon) = if let Some(ref fork_id) = req.fork_from {
         // Fork from existing topic: use request values if provided, otherwise copy from source
-        let source: Option<TopicRow> = sqlx::query_as("SELECT * FROM topics WHERE id = ?")
-            .bind(fork_id)
-            .fetch_optional(&state.pool)
-            .await?;
+        let source: Option<TopicRow> = sqlx::query_as(
+            "SELECT * FROM topics WHERE id = ? AND (preset = 1 OR user_id = ?)",
+        )
+        .bind(fork_id)
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?;
         let source = source.ok_or_else(|| AppError::NotFound("fork source topic not found".into()))?;
         (
             req.display_name.clone().or(source.display_name),

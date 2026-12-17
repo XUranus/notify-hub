@@ -1,7 +1,9 @@
-use axum::extract::FromRequestParts;
-use axum::extract::FromRef;
+use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
 use axum::http::request::Parts;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use notifyhub_common::error::AppError;
 
@@ -30,10 +32,45 @@ impl AuthUser {
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
+/// Validate a JWT and verify that its subject still exists and has not changed password since
+/// the token was issued. The role is loaded from the database so a deleted/demoted account
+/// cannot keep using an old token until its natural expiry.
+async fn validate_user_jwt(
+    pool: &sqlx::SqlitePool,
+    jwt_secret: &str,
+    token: &str,
+) -> Result<Claims, AppError> {
+    let mut claims = validate_token(token, jwt_secret)?;
+    let user_id: i64 = claims
+        .sub
+        .parse()
+        .map_err(|_| AppError::Unauthorized("invalid user id in token".into()))?;
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT role, password_changed_at FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    let (role, password_changed_at) =
+        row.ok_or_else(|| AppError::Unauthorized("user no longer exists".into()))?;
+    if password_changed_at > 0 && (claims.iat as i64) < password_changed_at {
+        return Err(AppError::Unauthorized(
+            "token was revoked by a password change".into(),
+        ));
+    }
+    claims.role = role;
+    Ok(claims)
+}
+
+impl<S> FromRequestParts<S> for AuthUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         // Extract config from extensions (injected by AppState middleware as Arc<Config>)
         let config = parts
             .extensions
@@ -51,7 +88,8 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
             .or_else(|| auth_header.strip_prefix("bearer "))
             .ok_or_else(|| AppError::Unauthorized("invalid Authorization format".into()))?;
 
-        let claims = validate_token(token, &config.jwt_secret)?;
+        let app_state = AppState::from_ref(state);
+        let claims = validate_user_jwt(&app_state.pool, &config.jwt_secret, token).await?;
 
         Ok(AuthUser { claims })
     }
@@ -67,10 +105,83 @@ pub fn require_admin(auth: &AuthUser) -> Result<(), AppError> {
 
 /// Extractor for dual auth: tries JWT first, then API token lookup in database.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct DualAuth {
     pub claims: Claims,
     pub is_api_token: bool,
+    pub scopes: Option<Vec<String>>,
+}
+
+impl DualAuth {
+    /// API tokens carry explicit channel scopes; JWT callers are unrestricted.
+    pub fn allows_channel(&self, channel: &str) -> bool {
+        if !self.is_api_token {
+            return true;
+        }
+        self.scopes
+            .as_ref()
+            .is_some_and(|scopes| scopes.iter().any(|s| s.eq_ignore_ascii_case(channel)))
+    }
+}
+
+fn ip_matches(entry: &str, ip: IpAddr) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    if let Ok(exact) = entry.parse::<IpAddr>() {
+        return exact == ip;
+    }
+    let Some((base, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(prefix)) = (base.parse::<IpAddr>(), prefix.parse::<u32>()) else {
+        return false;
+    };
+    match (net, ip) {
+        (IpAddr::V4(net), IpAddr::V4(ip)) => {
+            if prefix > 32 {
+                return false;
+            }
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(net) & mask) == (u32::from(ip) & mask)
+        }
+        (IpAddr::V6(net), IpAddr::V6(ip)) => {
+            if prefix > 128 {
+                return false;
+            }
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(net) & mask) == (u128::from(ip) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn ip_allowed(entries: &[String], ip: IpAddr) -> bool {
+    entries.is_empty() || entries.iter().any(|entry| ip_matches(entry, ip))
+}
+
+static TOKEN_RATE_LIMITS: Mutex<Option<HashMap<i64, VecDeque<Instant>>>> = Mutex::new(None);
+
+fn token_rate_limit_allows(token_id: i64, limit: u32) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    let mut guard = TOKEN_RATE_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let entries = map.entry(token_id).or_default();
+    while entries
+        .front()
+        .is_some_and(|ts| now.duration_since(*ts) >= window)
+    {
+        entries.pop_front();
+    }
+    if entries.len() >= limit as usize {
+        return false;
+    }
+    entries.push_back(now);
+    true
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for DualAuth
@@ -80,13 +191,19 @@ where
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        // Try JWT first (inline validation to avoid FromRef bound issues)
+        let app_state = AppState::from_ref(state);
+
+        // Try JWT first (with database-backed revocation checks)
         let config = parts.extensions.get::<Arc<Config>>();
         if let Some(config) = config {
             if let Some(auth_header) = parts.headers.get("authorization").and_then(|v| v.to_str().ok()) {
                 if let Some(token) = auth_header.strip_prefix("Bearer ").or_else(|| auth_header.strip_prefix("bearer ")) {
-                    if let Ok(claims) = validate_token(token, &config.jwt_secret) {
-                        return Ok(DualAuth { claims, is_api_token: false });
+                    if let Ok(claims) = validate_user_jwt(&app_state.pool, &config.jwt_secret, token).await {
+                        return Ok(DualAuth {
+                            claims,
+                            is_api_token: false,
+                            scopes: None,
+                        });
                     }
                 }
             }
@@ -100,19 +217,18 @@ where
             .or_else(|| auth_header.strip_prefix("bearer "))
             .ok_or_else(|| AppError::Unauthorized("invalid Authorization format".into()))?;
 
-        // Get pool from AppState
-        let app_state = AppState::from_ref(state);
-
-        // Look up API token in database
-        let row: Option<(i64, String, i32, Option<i64>)> = sqlx::query_as(
-            "SELECT id, COALESCE(CAST(user_id AS TEXT), ''), enabled, expires_at FROM api_tokens WHERE token = ?"
+        // Look up API token in database, including the restrictions configured for it.
+        let row: Option<(i64, String, i32, Option<i64>, String, i64, Option<String>)> = sqlx::query_as(
+            r#"SELECT id, COALESCE(CAST(user_id AS TEXT), ''), enabled, expires_at,
+                      scopes, rate_limit, ip_whitelist
+               FROM api_tokens WHERE token = ?"#,
         )
         .bind(token_str)
         .fetch_optional(&app_state.pool)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-        let (token_id, user_id_str, enabled, expires_at) =
+        let (token_id, user_id_str, enabled, expires_at, scopes_json, rate_limit, ip_whitelist_json) =
             row.ok_or_else(|| AppError::Unauthorized("invalid API token".into()))?;
 
         if enabled == 0 {
@@ -123,6 +239,31 @@ where
             if chrono::Utc::now().timestamp() > exp {
                 return Err(AppError::Unauthorized("token has expired".into()));
             }
+        }
+
+        let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+        let ip_whitelist: Option<Vec<String>> = ip_whitelist_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+
+        if let Some(ref whitelist) = ip_whitelist {
+            if !whitelist.is_empty() {
+                let client_ip = parts
+                    .extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|info| info.0.ip())
+                    .ok_or_else(|| AppError::Forbidden("client IP unavailable".into()))?;
+                if !ip_allowed(whitelist, client_ip) {
+                    return Err(AppError::Forbidden("client IP is not in the token whitelist".into()));
+                }
+            }
+        }
+
+        let rate_limit = rate_limit.clamp(0, u32::MAX as i64) as u32;
+        if !token_rate_limit_allows(token_id, rate_limit) {
+            return Err(AppError::TooManyRequests(format!(
+                "API token rate limit exceeded ({rate_limit}/min)"
+            )));
         }
 
         // Update last_used_at
@@ -140,6 +281,29 @@ where
             iat: now as usize,
         };
 
-        Ok(DualAuth { claims, is_api_token: true })
+        Ok(DualAuth {
+            claims,
+            is_api_token: true,
+            scopes: Some(scopes),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_whitelist_matches_exact_and_cidr() {
+        let allowed = vec![
+            "203.0.113.10".to_string(),
+            "192.168.1.0/24".to_string(),
+            "2001:db8::/32".to_string(),
+        ];
+        assert!(ip_allowed(&allowed, "203.0.113.10".parse().unwrap()));
+        assert!(ip_allowed(&allowed, "192.168.1.42".parse().unwrap()));
+        assert!(ip_allowed(&allowed, "2001:db8::1".parse().unwrap()));
+        assert!(!ip_allowed(&allowed, "192.168.2.1".parse().unwrap()));
+        assert!(!ip_allowed(&allowed, "203.0.113.11".parse().unwrap()));
     }
 }

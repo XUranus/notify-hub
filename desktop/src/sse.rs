@@ -104,7 +104,9 @@ pub fn start_sse(
                 // Read SSE stream line by line
                 let mut stream = resp.bytes_stream();
                 use futures_util::StreamExt;
-                let mut buffer = String::new();
+                // Keep raw bytes until a newline is found: decoding each network chunk with
+                // from_utf8_lossy corrupted multi-byte characters split across chunks.
+                let mut buffer: Vec<u8> = Vec::new();
                 let mut had_data = false;
 
                 loop {
@@ -140,12 +142,14 @@ pub fn start_sse(
                         }
                     };
 
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    buffer.extend_from_slice(&bytes);
 
                     // Process complete lines
-                    while let Some(newline_pos) = buffer.find('\n') {
-                        let line = buffer[..newline_pos].trim().to_string();
-                        buffer = buffer[newline_pos + 1..].to_string();
+                    while let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+                        let raw_line: Vec<u8> = buffer.drain(..=newline_pos).collect();
+                        let line = String::from_utf8_lossy(&raw_line[..newline_pos])
+                            .trim()
+                            .to_string();
 
                         if line.is_empty() || line.starts_with(':') {
                             continue; // skip empty lines and heartbeats

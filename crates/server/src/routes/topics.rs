@@ -214,11 +214,14 @@ async fn fork_topic(
     let user_id = auth.user_id()?;
     let now = chrono::Utc::now().timestamp();
 
-    // Get the source topic
-    let source: Option<TopicRow> = sqlx::query_as("SELECT * FROM topics WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.pool)
-        .await?;
+    // Get the source topic, allowing preset topics or topics owned by the caller only.
+    let source: Option<TopicRow> = sqlx::query_as(
+        "SELECT * FROM topics WHERE id = ? AND (preset = 1 OR user_id = ?)",
+    )
+    .bind(&id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
 
     let source = source.ok_or_else(|| AppError::NotFound("topic not found".into()))?;
 

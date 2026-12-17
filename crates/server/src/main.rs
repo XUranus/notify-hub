@@ -323,53 +323,93 @@ async fn serve_upload(
     token: Option<String>,
     config: std::sync::Arc<Config>,
 ) -> Result<axum::response::Response, axum::http::StatusCode> {
-    let file_path = upload_dir.join(&path);
+    // Resolve the token first so an invalid credential is rejected before touching the file.
+    let claims = match token {
+        Some(token) => Some(
+            auth::jwt::validate_token(&token, &config.jwt_secret)
+                .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?,
+        ),
+        None => None,
+    };
 
-    // Prevent directory traversal
-    if !file_path.starts_with(&upload_dir) {
+    // Canonicalize both sides: the old lexical `starts_with` accepted `/uploads/../../etc/passwd`
+    // because `..` is just another path component. Canonicalization also catches symlinks that
+    // point outside the upload root.
+    let root = tokio::fs::canonicalize(&upload_dir)
+        .await
+        .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    let candidate = upload_dir.join(&path);
+    let file_path = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    if !file_path.starts_with(&root) {
         return Err(axum::http::StatusCode::FORBIDDEN);
     }
-
-    if !file_path.exists() {
+    if !file_path.is_file() {
         return Err(axum::http::StatusCode::NOT_FOUND);
     }
 
     let mime = mime_guess::from_path(&file_path)
         .first_or_octet_stream()
         .to_string();
+    // Public, tokenless embedding is limited to passive raster images. SVG can execute script
+    // when opened directly and is treated like active content below.
+    let is_public_image = matches!(
+        mime.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-icon"
+    );
 
-    // Validate token if provided; reject if invalid/expired.
-    // A missing token is only accepted for images, which message bodies embed as bare URLs
-    // that clients fetch without an Authorization header. Anything else (archives, dumps,
-    // executables) must present a token, so a leaked URL is not a bearer of the file.
-    let token_present = token.is_some();
-    let authed = match token {
-        Some(token) => {
-            auth::jwt::validate_token(&token, &config.jwt_secret)
-                .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
-            true
-        }
-        None => mime.starts_with("image/"),
-    };
-    if !authed {
+    if claims.is_none() && !is_public_image {
         return Err(axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    // A token must match the owner directory in the URL. Without this any logged-in user who
+    // learned another user's URL could read non-image files with their own JWT. Admins may
+    // inspect any upload.
+    if let Some(ref claims) = claims {
+        if claims.role != "admin" {
+            let owner = path.split('/').next().unwrap_or_default();
+            if owner != claims.sub {
+                return Err(axum::http::StatusCode::FORBIDDEN);
+            }
+        }
     }
 
     let data = tokio::fs::read(&file_path).await.map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Anything fetched with a credential stays out of shared caches.
-    let cache_control = if token_present {
+    let cache_control = if claims.is_some() {
         "private, max-age=86400"
     } else {
         "public, max-age=86400"
     };
 
-    let response = axum::response::Response::builder()
+    let mut builder = axum::response::Response::builder()
         .status(axum::http::StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, mime)
+        .header(axum::http::header::CONTENT_TYPE, mime.clone())
         .header(axum::http::header::CACHE_CONTROL, cache_control)
-        .body(axum::body::Body::from(data))
-        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+        .header("x-content-type-options", "nosniff");
 
-    Ok(response)
+    // Never let active content (SVG/HTML/etc.) render inline on the application origin.
+    if !is_public_image {
+        builder = builder.header(
+            axum::http::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"download\"",
+        );
+    }
+    if mime == "image/svg+xml" || mime.starts_with("text/") || mime.contains("html") || mime.contains("xml") {
+        builder = builder.header(
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+    }
+
+    builder
+        .body(axum::body::Body::from(data))
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
 }

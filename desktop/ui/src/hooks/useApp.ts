@@ -122,6 +122,7 @@ export function useApp() {
   // the connect form never flashes for already-authenticated users and the
   // dashboard only mounts once its data is ready.
   const [currentView, setCurrentView] = useState<'boot' | 'connect' | 'dashboard'>('boot')
+  const currentViewRef = useRef(currentView)
   const [viewMode, setViewMode] = useState<string>(() => localStorage.getItem('viewMode') || 'messages')
   const [offlineMode, setOfflineMode] = useState(false)
   const [clientUuid, setClientUuid] = useState<string>('')
@@ -351,11 +352,10 @@ export function useApp() {
   // ── Connect ──
   const handleConnect = useCallback(async (url: string, username: string, password: string) => {
     const cfg = await invoke('get_config')
+    // Preserve language/log/DND preferences; only replace the server credentials.
     const newCfg = {
-      server: { url, username, password, jwt: '' },
-      client: { uuid: cfg.client.uuid, name: cfg.client.name },
-      autostart: cfg.autostart || false, auto_download_images: cfg.auto_download_images || false,
-      connection_mode: cfg.connection_mode || 'sse'
+      ...cfg,
+      server: { ...(cfg.server || {}), url, username, password, jwt: '' },
     }
     await invoke('save_config', { cfg: newCfg })
     // Save to localStorage for auto-fill on next login
@@ -365,6 +365,9 @@ export function useApp() {
     await refreshMessages()
     setCurrentView('dashboard')
   }, [refreshMessages])
+
+  // Keep the interval below able to read the latest view without recreating the initializer.
+  useEffect(() => { currentViewRef.current = currentView }, [currentView])
 
   // ── Status Polling + Tray Update ──
   useEffect(() => {
@@ -413,7 +416,7 @@ export function useApp() {
       } catch {}
     }, NEW_MESSAGE_CHECK_INTERVAL_MS)
     // Also refresh periodically to sync read/flag state
-    const refreshTimer = setInterval(() => { if (currentView === 'dashboard') refreshMessages() }, REFRESH_INTERVAL_MS)
+    const refreshTimer = setInterval(() => { if (currentViewRef.current === 'dashboard') refreshMessages() }, REFRESH_INTERVAL_MS)
     return () => { if (unlisten) unlisten(); clearInterval(checkNewTimer); clearInterval(refreshTimer) }
   }, [])
 

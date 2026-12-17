@@ -292,3 +292,19 @@ impl std::str::FromStr for TokenExpiration {
         }
     }
 }
+
+
+/// Separator used to namespace client-supplied idempotency keys by user. The `messages`
+/// table has a global UNIQUE constraint on `idempotency_key`; storing the scoped form makes
+/// that constraint enforce per-user uniqueness without rebuilding existing tables.
+pub const IDEMPOTENCY_KEY_SEP: char = '\u{1f}';
+
+pub fn scope_idempotency_key(user_id: i64, key: &str) -> String {
+    format!("{user_id}{IDEMPOTENCY_KEY_SEP}{key}")
+}
+
+/// Remove a user-scoped prefix for API responses; legacy unscoped values pass through.
+pub fn unscope_idempotency_key(user_id: i64, key: &str) -> String {
+    let prefix = format!("{user_id}{IDEMPOTENCY_KEY_SEP}");
+    key.strip_prefix(&prefix).unwrap_or(key).to_string()
+}

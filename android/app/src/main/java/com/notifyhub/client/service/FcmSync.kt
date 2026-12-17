@@ -135,6 +135,15 @@ object FcmSync {
         config: ClientConfig,
         deleteLocalTokenWhenDisabled: Boolean = false,
     ): Pair<ClientConfig, RegisterResult> = mutex.withLock {
+        syncWithUuidRecoveryLocked(context, config, deleteLocalTokenWhenDisabled)
+    }
+
+    /** Same as [syncWithUuidRecovery], for callers that already hold [mutex]. */
+    private suspend fun syncWithUuidRecoveryLocked(
+        context: Context,
+        config: ClientConfig,
+        deleteLocalTokenWhenDisabled: Boolean,
+    ): Pair<ClientConfig, RegisterResult> {
         val appContext = context.applicationContext
         var effective = config
         var api = ApiClient(effective.serverUrl, effective.jwtToken)
@@ -149,7 +158,7 @@ object FcmSync {
             result = syncLocked(appContext, api, effective, deleteLocalTokenWhenDisabled)
         }
 
-        effective to result
+        return effective to result
     }
 
     /** Fire-and-forget: upload a token when FCM is enabled, clear the stored one when disabled. */
@@ -168,11 +177,25 @@ object FcmSync {
             // used to leave the UI showing "on" while the server held no token at all.
             for (attempt in 1..SYNC_ATTEMPTS) {
                 if (attempt > 1) delay(RETRY_DELAY_MS)
-                val (cfg, res) = syncWithUuidRecovery(
-                    appContext,
-                    effective,
-                    deleteLocalTokenWhenDisabled = true,
-                )
+                val outcome = mutex.withLock {
+                    val current = ConfigStore.load(appContext)
+                    // Logout/login may have replaced credentials while this coroutine waited for
+                    // the lock; never re-register the old account with a stale captured config.
+                    if (current.jwtToken.isBlank() ||
+                        current.serverUrl.isBlank() ||
+                        current.jwtToken != config.jwtToken ||
+                        current.serverUrl != config.serverUrl
+                    ) {
+                        null
+                    } else {
+                        syncWithUuidRecoveryLocked(appContext, current, deleteLocalTokenWhenDisabled = true)
+                    }
+                }
+                if (outcome == null) {
+                    AppLogger.w(TAG, "FCM sync aborted: account changed while waiting")
+                    return@launch
+                }
+                val (cfg, res) = outcome
                 effective = cfg
                 result = res
                 if (res != RegisterResult.FAILED) break
