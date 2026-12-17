@@ -1,6 +1,6 @@
 {
   "productName": "NotifyHub Client",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "identifier": "com.notifyhub.client",
   "build": {
     "frontendDist": "ui/dist",
