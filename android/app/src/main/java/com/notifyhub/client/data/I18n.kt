@@ -33,6 +33,8 @@ object I18n {
         "en" to mapOf(
             "app_name" to "NotifyHub Client",
             "config_desc" to "Connect to your NotifyHub server to receive push notifications.",
+            "config_login_title" to "Sign in to your server",
+            "config_login_subtitle" to "Self-hosted notification client",
             "config_uuid" to "Client UUID",
             "config_server_url" to "Server URL",
             "config_api_key" to "API Key",
@@ -300,6 +302,8 @@ object I18n {
         "zh" to mapOf(
             "app_name" to "NotifyHub 客户端",
             "config_desc" to "连接到 NotifyHub 服务器以接收推送通知。",
+            "config_login_title" to "登录到服务器",
+            "config_login_subtitle" to "自托管通知客户端",
             "config_uuid" to "客户端 UUID",
             "config_server_url" to "服务器地址",
             "config_api_key" to "API 密钥",
@@ -567,6 +571,8 @@ object I18n {
         "ja" to mapOf(
             "app_name" to "NotifyHub クライアント",
             "config_desc" to "NotifyHub サーバーに接続してプッシュ通知を受信します。",
+            "config_login_title" to "サーバーにログイン",
+            "config_login_subtitle" to "セルフホスト型通知クライアント",
             "config_uuid" to "クライアント UUID",
             "config_server_url" to "サーバーURL",
             "config_api_key" to "APIキー",
@@ -826,6 +832,8 @@ object I18n {
         "ko" to mapOf(
             "app_name" to "NotifyHub 클라이언트",
             "config_desc" to "NotifyHub 서버에 연결하여 푸시 알림을 수신합니다.",
+            "config_login_title" to "서버에 로그인",
+            "config_login_subtitle" to "셀프 호스팅 알림 클라이언트",
             "config_uuid" to "클라이언트 UUID",
             "config_server_url" to "서버 URL",
             "config_api_key" to "API 키",
