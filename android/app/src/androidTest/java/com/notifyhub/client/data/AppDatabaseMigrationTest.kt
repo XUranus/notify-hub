@@ -119,4 +119,36 @@ class AppDatabaseMigrationTest {
         }
         db.close()
     }
+
+    @Test
+    fun migrate4To5NormalizesTopicIcons() {
+        helper.createDatabase(testDb, 4).use { db ->
+            db.execSQL(
+                "INSERT INTO messages (id, title, body, level, received_at, is_read, flagged, priority, topic_id, topic_icon, format) " +
+                    "VALUES ('m1', 'Subject', 'Body', 'info', '2026-07-05 13:00:00', 0, 0, 0, 't1', 'ICON', 'text')"
+            )
+            db.execSQL(
+                "INSERT INTO messages (id, title, body, level, received_at, is_read, flagged, priority, topic_id, topic_icon, format) " +
+                    "VALUES ('m2', 'Subject 2', 'Body 2', 'info', '2026-07-05 13:01:00', 0, 0, 0, 't1', 'ICON', 'text')"
+            )
+        }
+
+        val db = helper.runMigrationsAndValidate(testDb, 5, true, *migrations())
+        db.query("SELECT COUNT(*) FROM topic_icons").use { cursor ->
+            cursor.moveToFirst()
+            assertEquals(1, cursor.getInt(0))
+        }
+        db.query("SELECT topic_icon, topic_icon_id FROM messages WHERE id = 'm1'").use { cursor ->
+            cursor.moveToFirst()
+            assertEquals(null, cursor.getString(0))
+            assertEquals(topicIconId("ICON"), cursor.getString(1))
+        }
+        db.close()
+    }
+
+    @Test
+    fun migrate1To5() {
+        helper.createDatabase(testDb, 1).use { createV1(it) }
+        helper.runMigrationsAndValidate(testDb, 5, true, *migrations()).close()
+    }
 }

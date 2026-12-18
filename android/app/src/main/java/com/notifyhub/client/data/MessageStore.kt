@@ -117,8 +117,37 @@ object MessageStore {
         topicName = topicName,
         topicDisplayName = topicDisplayName,
         topicDescription = topicDescription,
-        topicIcon = topicIcon,
+        topicIcon = null,
+        topicIconId = topicIcon?.takeIf { it.isNotBlank() }?.let(::topicIconId),
     )
+
+    fun MessageSummary.toLocal(): LocalMessage = LocalMessage(
+        id = id,
+        title = title,
+        body = body,
+        level = level,
+        receivedAt = receivedAt,
+        read = isRead,
+        flagged = flagged,
+        tags = tags,
+        priority = priority,
+        url = url,
+        attachment = attachment,
+        format = format,
+        localImagePath = localImagePath,
+        topicId = topicId,
+        topicName = topicName,
+        topicDisplayName = topicDisplayName,
+        topicDescription = topicDescription,
+        topicIcon = topicIcon,
+        bodyLoaded = bodyLoaded,
+    )
+
+    private fun iconsFor(icons: List<String?>): List<TopicIconEntity> =
+        icons
+            .mapNotNull { icon -> icon?.takeIf { it.isNotBlank() } }
+            .distinct()
+            .map { icon -> TopicIconEntity(topicIconId(icon), icon) }
 
     fun MessageEntity.toLocal(): LocalMessage = LocalMessage(
         id = id,
@@ -159,7 +188,8 @@ object MessageStore {
         topicName = topicName,
         topicDisplayName = topicDisplayName,
         topicDescription = topicDescription,
-        topicIcon = topicIcon,
+        topicIcon = null,
+        topicIconId = topicIcon?.takeIf { it.isNotBlank() }?.let(::topicIconId),
     )
 
     // ── Initialization / Migration ──────────────────────────────────────────
@@ -201,11 +231,16 @@ object MessageStore {
                     return@withContext
                 }
                 try {
-                    val dao = AppDatabase.getInstance(context).messageDao()
+                    val db = AppDatabase.getInstance(context)
+                    val dao = db.messageDao()
                     val entities = old.map { it.toEntity() }
+                    val icons = iconsFor(old.map { it.topicIcon })
                     // Insert and clear atomically from the app's perspective: a crash before the
                     // clear leaves prefs in place and the retry is idempotent (same message ids).
-                    dao.insertAll(entities)
+                    db.withTransaction {
+                        if (icons.isNotEmpty()) dao.insertIcons(icons)
+                        dao.insertAll(entities)
+                    }
                     prefs.edit().clear().apply()
                     migrated = true
                     AppLogger.i(TAG, "Migrated ${entities.size} messages from SharedPreferences to Room")
@@ -232,7 +267,7 @@ object MessageStore {
         searchQuery: String = "",
     ): Flow<List<LocalMessage>> {
         val dao = AppDatabase.getInstance(context).messageDao()
-        val baseFlow: Flow<List<MessageEntity>> = when {
+        val baseFlow: Flow<List<MessageSummary>> = when {
             searchQuery.isNotBlank() -> dao.searchFlow(searchQuery)
             filter == MessageFilter.UNREAD -> dao.getUnreadFlow()
             filter == MessageFilter.READ -> dao.getReadFlow()
@@ -267,6 +302,17 @@ object MessageStore {
     suspend fun getById(context: Context, id: String): LocalMessage? {
         ensureMigrated(context)
         return AppDatabase.getInstance(context).messageDao().getById(id)?.toLocal()
+    }
+
+    suspend fun getBody(context: Context, id: String): String? {
+        ensureMigrated(context)
+        return AppDatabase.getInstance(context).messageDao().getBody(id)
+    }
+
+    suspend fun getByIds(context: Context, ids: List<String>): List<LocalMessage> {
+        if (ids.isEmpty()) return emptyList()
+        ensureMigrated(context)
+        return AppDatabase.getInstance(context).messageDao().getByIds(ids).map { it.toLocal() }
     }
 
     // ── Write operations (suspend) ──────────────────────────────────────────
@@ -313,9 +359,13 @@ object MessageStore {
                     topicName = incoming.topicName,
                     topicDisplayName = incoming.topicDisplayName,
                     topicDescription = incoming.topicDescription,
-                    topicIcon = incoming.topicIcon,
+                    topicIcon = null,
+                    topicIconId = incoming.topicIconId ?: old.topicIconId,
                 )
             }
+
+            val icons = iconsFor(unique.map { it.topicIcon })
+            if (icons.isNotEmpty()) dao.insertIcons(icons)
 
             if (fresh.isNotEmpty()) {
                 dao.insertAll(fresh.map { it.toEntity() })
@@ -361,12 +411,18 @@ object MessageStore {
             val dao = db.messageDao()
             for (topic in topics) {
                 val topicId = topic.id?.takeIf { it.isNotBlank() } ?: continue
+                val icon = topic.icon?.takeIf { it.isNotBlank() }
+                val iconId = icon?.let { id ->
+                    val key = topicIconId(id)
+                    dao.insertIcons(listOf(TopicIconEntity(key, id)))
+                    key
+                }
                 dao.updateTopicMetadata(
                     topicId = topicId,
                     name = topic.name,
                     displayName = topic.displayName,
                     description = topic.description,
-                    icon = topic.icon,
+                    iconId = iconId,
                 )
             }
         }
@@ -409,7 +465,13 @@ object MessageStore {
     }
 
     suspend fun insert(context: Context, message: LocalMessage, index: Int = 0) {
-        AppDatabase.getInstance(context).messageDao().insert(message.toEntity())
+        val db = AppDatabase.getInstance(context)
+        val dao = db.messageDao()
+        val icons = iconsFor(listOf(message.topicIcon))
+        db.withTransaction {
+            if (icons.isNotEmpty()) dao.insertIcons(icons)
+            dao.insert(message.toEntity())
+        }
     }
 
     suspend fun deleteByIds(context: Context, ids: List<String>) {

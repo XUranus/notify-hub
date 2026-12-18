@@ -34,4 +34,38 @@ data class MessageEntity(
     @ColumnInfo(name = "topic_display_name") val topicDisplayName: String? = null,
     @ColumnInfo(name = "topic_description") val topicDescription: String? = null,
     @ColumnInfo(name = "topic_icon") val topicIcon: String? = null,
+    @ColumnInfo(name = "topic_icon_id") val topicIconId: String? = null,
+)
+
+@Entity(tableName = "topic_icons")
+data class TopicIconEntity(
+    @PrimaryKey val id: String,
+    val icon: String,
+)
+
+const val BODY_PREVIEW_CHARS = 500
+
+internal fun topicIconId(icon: String): String =
+    java.util.UUID.nameUUIDFromBytes(icon.toByteArray(Charsets.UTF_8)).toString()
+
+data class MessageSummary(
+    val id: String,
+    val title: String,
+    val body: String,
+    @ColumnInfo(name = "body_loaded") val bodyLoaded: Boolean,
+    val level: String,
+    @ColumnInfo(name = "received_at") val receivedAt: String,
+    @ColumnInfo(name = "is_read") val isRead: Boolean,
+    val flagged: Boolean,
+    val tags: String?,
+    val priority: Int,
+    val url: String?,
+    val attachment: String?,
+    val format: String?,
+    @ColumnInfo(name = "local_image_path") val localImagePath: String?,
+    @ColumnInfo(name = "topic_id") val topicId: String?,
+    @ColumnInfo(name = "topic_name") val topicName: String?,
+    @ColumnInfo(name = "topic_display_name") val topicDisplayName: String?,
+    @ColumnInfo(name = "topic_description") val topicDescription: String?,
+    @ColumnInfo(name = "topic_icon") val topicIcon: String?,
 )

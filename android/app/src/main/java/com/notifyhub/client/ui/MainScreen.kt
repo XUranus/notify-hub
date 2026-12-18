@@ -100,6 +100,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -107,6 +108,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -187,6 +189,8 @@ fun MainScreen(
 
     var showSearch by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var debouncedSearchQuery by remember { mutableStateOf("") }
+    val bodyCache = remember { mutableStateMapOf<String, String>() }
 
     // Filter state
     var currentFilter by remember { mutableStateOf(MessageFilter.ALL) }
@@ -243,6 +247,15 @@ fun MainScreen(
     // Topic view state
     var viewMode by remember { mutableStateOf(ConfigStore.getViewMode(context)) }
     var topicDetailKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isNotBlank()) kotlinx.coroutines.delay(200)
+        debouncedSearchQuery = searchQuery
+    }
+    var filtered by remember { mutableStateOf<List<LocalMessage>>(emptyList()) }
+    LaunchedEffect(currentFilter, debouncedSearchQuery) {
+        MessageStore.getFilteredFlow(context, currentFilter, debouncedSearchQuery).collect { filtered = it }
+    }
 
     // A selection only means something against the list it was made on. When the visible set
     // changes underneath it (filter, query, view mode, or opening and closing a topic), drop it:
@@ -338,23 +351,6 @@ fun MainScreen(
         }
     }
 
-    // In-memory filter/search (fast for 10k+ items)
-    val filtered by remember {
-        derivedStateOf {
-            allMessages.filter { msg ->
-                val matchesSearch = searchQuery.isBlank() ||
-                    msg.title.contains(searchQuery, ignoreCase = true) ||
-                    msg.body.contains(searchQuery, ignoreCase = true)
-                val matchesFilter = when (currentFilter) {
-                    MessageFilter.ALL -> true
-                    MessageFilter.UNREAD -> !msg.read
-                    MessageFilter.READ -> msg.read
-                    MessageFilter.FLAGGED -> msg.flagged
-                }
-                matchesSearch && matchesFilter
-            }
-        }
-    }
     val visibleMessages by remember {
         derivedStateOf {
             val detailKey = topicDetailKey
@@ -381,6 +377,30 @@ fun MainScreen(
         val rangeIds = (start..end).map { list[it].id }.toSet()
         selectedIds.clear()
         selectedIds.addAll(rangeIds)
+    }
+
+    fun openMessageDetail(msg: LocalMessage) {
+        scope.launch {
+            try {
+                val full = withContext(Dispatchers.IO) { MessageStore.getById(context, msg.id) } ?: msg
+                selectedMessage = if (msg.read) full else full.copy(read = true)
+            } catch (e: Exception) {
+                AppLogger.e("MainScreen", "Load message detail failed", e)
+                selectedMessage = msg
+            }
+        }
+    }
+
+    fun copyMessageBody(msg: LocalMessage) {
+        scope.launch {
+            val body = if (msg.bodyLoaded) msg.body else {
+                try { withContext(Dispatchers.IO) { MessageStore.getBody(context, msg.id) } ?: msg.body }
+                catch (e: Exception) { AppLogger.e("MainScreen", "Load message body failed", e); msg.body }
+            }
+            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("message", body))
+            Toast.makeText(context, I18n["copied"], Toast.LENGTH_SHORT).show()
+        }
     }
 
     // Show snackbar when message is deleted
@@ -912,8 +932,12 @@ fun MainScreen(
                                             lastDeletedTopicName = topicNameForUndo
                                             // Delay to let dismiss animation finish before list recomposes
                                             kotlinx.coroutines.delay(300)
-                                            MessageStore.deleteByIds(context, messagesToDelete.map { it.id })
-                                            lastDeletedTopicMessages = messagesToDelete
+                                            val ids = messagesToDelete.map { it.id }
+                                            val fullMessages = withContext(Dispatchers.IO) {
+                                                MessageStore.getByIds(context, ids)
+                                            }.ifEmpty { messagesToDelete }
+                                            MessageStore.deleteByIds(context, ids)
+                                            lastDeletedTopicMessages = fullMessages
                                         }
                                         true
                                     }
@@ -1035,6 +1059,17 @@ fun MainScreen(
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     items(filtered, key = { it.id }) { msg ->
+                        val cachedBody = bodyCache[msg.id] ?: if (msg.bodyLoaded) msg.body else null
+                        LaunchedEffect(msg.id) {
+                            if (cachedBody == null) {
+                                val body = withContext(Dispatchers.IO) { MessageStore.getBody(context, msg.id) }
+                                if (body != null) {
+                                    if (bodyCache.size >= 200) bodyCache.remove(bodyCache.keys.first())
+                                    bodyCache[msg.id] = body
+                                }
+                            }
+                        }
+                        val cardMessage = if (cachedBody != null) msg.copy(body = cachedBody, bodyLoaded = true) else msg
                         val dismissState = rememberSwipeToDismissBoxState(
                             confirmValueChange = { value ->
                                 when (value) {
@@ -1094,7 +1129,7 @@ fun MainScreen(
                             }
                         ) {
                             MessageCard(
-                                msg = msg,
+                                msg = cardMessage,
                                 selectionMode = selectionMode,
                                 isSelected = selectedIds.contains(msg.id),
                                 onLongClick = {
@@ -1119,7 +1154,7 @@ fun MainScreen(
                                                     catch (e: Exception) { AppLogger.e("MainScreen", "Mark read failed", e) }
                                                 }
                                         }
-                                        selectedMessage = msg
+                                        openMessageDetail(msg)
                                     }
                                 },
                                 onDoubleClick = {
@@ -1130,10 +1165,7 @@ fun MainScreen(
                                             Toast.makeText(context, "Invalid URL", Toast.LENGTH_SHORT).show()
                                         }
                                     } else {
-                                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                                        val clip = android.content.ClipData.newPlainText("message", msg.body)
-                                        clipboard.setPrimaryClip(clip)
-                                        Toast.makeText(context, I18n["copied"], Toast.LENGTH_SHORT).show()
+                                        copyMessageBody(msg)
                                     }
                                 }
                             )
@@ -1279,7 +1311,7 @@ fun MainScreen(
                                                     catch (e: Exception) { AppLogger.e("MainScreen", "Mark read failed", e) }
                                                 }
                                         }
-                                        selectedMessage = msg
+                                        openMessageDetail(msg)
                                     }
                                 },
                                 onDoubleClick = {
@@ -1290,10 +1322,7 @@ fun MainScreen(
                                             Toast.makeText(context, "Invalid URL", Toast.LENGTH_SHORT).show()
                                         }
                                     } else {
-                                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                                        val clip = android.content.ClipData.newPlainText("message", msg.body)
-                                        clipboard.setPrimaryClip(clip)
-                                        Toast.makeText(context, I18n["copied"], Toast.LENGTH_SHORT).show()
+                                        copyMessageBody(msg)
                                     }
                                 }
                             )

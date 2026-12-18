@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [MessageEntity::class], version = 4, exportSchema = true)
+@Database(entities = [MessageEntity::class, TopicIconEntity::class], version = 5, exportSchema = true)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
 
@@ -84,6 +84,44 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `topic_icons` (" +
+                        "`id` TEXT NOT NULL, `icon` TEXT NOT NULL, PRIMARY KEY(`id`))"
+                )
+                db.execSQL("ALTER TABLE messages ADD COLUMN topic_icon_id TEXT")
+                val rows = ArrayList<Pair<String, String>>()
+                db.query("SELECT id, topic_icon FROM messages WHERE topic_icon IS NOT NULL AND topic_icon != ''").use { cursor ->
+                    val idIndex = cursor.getColumnIndexOrThrow("id")
+                    val iconIndex = cursor.getColumnIndexOrThrow("topic_icon")
+                    while (cursor.moveToNext()) {
+                        rows.add(cursor.getString(idIndex) to cursor.getString(iconIndex))
+                    }
+                }
+                if (rows.isNotEmpty()) {
+                    val insertIcon = db.compileStatement("INSERT OR IGNORE INTO topic_icons (id, icon) VALUES (?, ?)")
+                    val updateMessage = db.compileStatement("UPDATE messages SET topic_icon_id = ?, topic_icon = NULL WHERE id = ?")
+                    try {
+                        for ((messageId, icon) in rows) {
+                            val iconId = topicIconId(icon)
+                            insertIcon.clearBindings()
+                            insertIcon.bindString(1, iconId)
+                            insertIcon.bindString(2, icon)
+                            insertIcon.executeInsert()
+                            updateMessage.clearBindings()
+                            updateMessage.bindString(1, iconId)
+                            updateMessage.bindString(2, messageId)
+                            updateMessage.executeUpdateDelete()
+                        }
+                    } finally {
+                        insertIcon.close()
+                        updateMessage.close()
+                    }
+                }
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -95,7 +133,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private val MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        private val MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         /**
          * The same chain `getInstance` installs, for the migration test.

@@ -57,4 +57,5 @@ data class LocalMessage(
     val topicDisplayName: String? = null,
     val topicDescription: String? = null,
     val topicIcon: String? = null,
+    val bodyLoaded: Boolean = true,
 )
