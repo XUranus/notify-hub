@@ -26,6 +26,12 @@ APPIMAGE="$(readlink -f "$APPIMAGE")"
 
 [ -f "$APPIMAGE" ] || { echo "patch-appimage: no such file: $APPIMAGE" >&2; exit 1; }
 [ -x "$TOOL" ] || { echo "patch-appimage: appimagetool not executable: $TOOL" >&2; exit 1; }
+case "$APPIMAGE" in
+  */tools/*)
+    echo "patch-appimage: refusing to patch a bundled tool AppImage: $APPIMAGE" >&2
+    exit 1
+    ;;
+esac
 
 WORK="$(mktemp -d)"
 chmod 755 "$WORK"

@@ -23,7 +23,7 @@ docker run --rm \
         cargo tauri build --bundles appimage
 
         # Patch AppRun to fix EGL_BAD_ALLOC on Arch/rolling-release distros
-        APPIMAGE=\$(find target/release/bundle/appimage -name '*.AppImage' | head -1)
+        APPIMAGE=\$(find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -1)
         TMPDIR=/tmp/appimage-patch
         rm -rf \$TMPDIR && mkdir -p \$TMPDIR
         cd \$TMPDIR

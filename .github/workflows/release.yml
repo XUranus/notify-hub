@@ -96,13 +96,13 @@ jobs:
       - name: Patch AppImage (fix EGL_BAD_ALLOC)
         working-directory: desktop
         run: |
-          APPIMAGE=$(find target/release/bundle/appimage -name "*.AppImage" | head -1)
+          APPIMAGE=$(find target/release/bundle/appimage -maxdepth 1 -type f -name "*.AppImage" | head -1)
           ./patch-appimage.sh "$APPIMAGE" x86_64
 
       - name: Rename artifact
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          APPIMAGE=$(find desktop/target/release/bundle/appimage -name "*.AppImage" | head -1)
+          APPIMAGE=$(find desktop/target/release/bundle/appimage -maxdepth 1 -type f -name "*.AppImage" | head -1)
           cp "$APPIMAGE" "NotifyHub-Desktop_${VERSION}_linux-amd64.AppImage"
 
       - uses: actions/upload-artifact@v4
@@ -166,13 +166,13 @@ jobs:
       - name: Patch AppImage (fix EGL_BAD_ALLOC)
         working-directory: desktop
         run: |
-          APPIMAGE=$(find target/release/bundle/appimage -name "*.AppImage" | head -1)
+          APPIMAGE=$(find target/release/bundle/appimage -maxdepth 1 -type f -name "*.AppImage" | head -1)
           ./patch-appimage.sh "$APPIMAGE" aarch64
 
       - name: Rename artifact
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          APPIMAGE=$(find desktop/target/release/bundle/appimage -name "*.AppImage" | head -1)
+          APPIMAGE=$(find desktop/target/release/bundle/appimage -maxdepth 1 -type f -name "*.AppImage" | head -1)
           cp "$APPIMAGE" "NotifyHub-Desktop_${VERSION}_linux-aarch64.AppImage"
 
       - uses: actions/upload-artifact@v4
