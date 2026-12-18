@@ -206,7 +206,7 @@ export function useApp() {
   const [errorDetailOpen, setErrorDetailOpen] = useState(false)
 
   // ── Connection State ──
-  const [connStatus, setConnStatus] = useState({ text: '—', connected: false })
+  const [connStatus, setConnStatus] = useState<{ text: string; connected: boolean; mode?: string }>({ text: '—', connected: false })
 
   // ── Helpers ──
   const escHtml = useCallback((s: string) => { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML }, [])
@@ -484,7 +484,7 @@ export function useApp() {
       try {
         const state = await invoke('get_poll_state')
         if (state.error) {
-          setConnStatus(prev => prev.text === state.error && !prev.connected ? prev : { text: state.error, connected: false })
+          setConnStatus(prev => prev.text === state.error && !prev.connected ? prev : { text: state.error, connected: false, mode: state.mode })
           const trayKey = `0|${state.mode || ''}|${state.error}`
           if (trayKey !== lastTrayKey) {
             lastTrayKey = trayKey
@@ -497,7 +497,7 @@ export function useApp() {
           setOfflineMode(false)
           const mode = state.mode || 'sse'
           const label = mode === 'sse' ? 'SSE' : mode === 'ws' ? 'WebSocket' : 'Poll'
-          setConnStatus(prev => prev.text === label && prev.connected ? prev : { text: label, connected: true })
+          setConnStatus(prev => prev.text === label && prev.connected && prev.mode === mode ? prev : { text: label, connected: true, mode })
           const trayKey = `1|${mode}`
           if (trayKey !== lastTrayKey) {
             lastTrayKey = trayKey

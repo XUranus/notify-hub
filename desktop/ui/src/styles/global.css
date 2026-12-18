@@ -202,9 +202,19 @@
     .status-dot.on { background: var(--success); }
     .status-dot.off { background: var(--error); }
     .status-dot.wait { background: var(--text3); animation: pulse 1.5s infinite; }
+    .status-indicator { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 6px; margin: -6px; cursor: default; }
+    .status-indicator .status-dot { width: 8px; height: 8px; margin-right: 0; }
+    .status-indicator.mode-poll { --status-color: #f59e0b; --status-halo: rgba(245, 158, 11, 0.5); }
+    .status-indicator.mode-ws { --status-color: #22c55e; --status-halo: rgba(34, 197, 94, 0.5); }
+    .status-indicator.mode-sse { --status-color: #3b82f6; --status-halo: rgba(59, 130, 246, 0.5); }
+    .status-indicator .status-dot.on { background: var(--status-color, var(--success)); animation: status-breathe 2s ease-in-out infinite; }
+    .status-tooltip { position: absolute; top: calc(100% + 14px); left: 0; transform: translateY(-2px); background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 0.7857rem; line-height: 1.2; padding: 4px 8px; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22); opacity: 0; pointer-events: none; transition: opacity 0.15s ease, transform 0.15s ease; z-index: 10001; }
+    .status-indicator:hover .status-tooltip { opacity: 1; transform: translateY(0); }
     .conn-error-icon { cursor: pointer; display: flex; align-items: center; gap: 4px; color: var(--error); transition: opacity 0.2s; }
     .conn-error-icon:hover { opacity: 0.8; }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+    @keyframes status-breathe { 0%, 100% { opacity: 1; box-shadow: 0 0 0 0 var(--status-halo), 0 0 6px var(--status-color); } 50% { opacity: 0.6; box-shadow: 0 0 0 5px transparent, 0 0 2px var(--status-color); } }
+    @media (prefers-reduced-motion: reduce) { .status-indicator .status-dot.on { animation: none; } }
     @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
     @keyframes fadeOut { from { opacity: 1; } to { opacity: 0; } }
@@ -281,7 +291,7 @@
     /* ── Topic View ── */
     .topic-card { display: flex; align-items: flex-start; gap: 12px; padding: 14px 14px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background 0.1s; box-sizing: border-box; }
     .topic-card:hover { background: var(--accent-soft); }
-    .topic-avatar { width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); overflow: hidden; }
+    .topic-avatar { width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0; align-self: center; display: flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); overflow: hidden; }
     .topic-avatar img { width: 100%; height: 100%; object-fit: cover; }
     .topic-avatar .topic-initials { font-size: 1rem; font-weight: 700; }
     .topic-avatar .topic-bell-icon { opacity: 0.6; }

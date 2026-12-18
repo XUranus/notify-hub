@@ -3,7 +3,7 @@ import { useState, useRef, useEffect } from 'react'
 interface Props {
   T: Record<string, string>
   invoke: (cmd: string) => Promise<any>
-  connStatus: { text: string; connected: boolean }
+  connStatus: { text: string; connected: boolean; mode?: string }
   onCompose: () => void
   onViewToggle: () => void
   viewMode: string
@@ -49,10 +49,10 @@ export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewM
         )}
         <span id="connStatus" style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'4px'}}>
           {connStatus.connected ? (
-            <>
+            <span className={`status-indicator mode-${connStatus.mode === 'poll' || connStatus.mode === 'ws' || connStatus.mode === 'sse' ? connStatus.mode : connStatus.text === 'Poll' ? 'poll' : connStatus.text === 'WebSocket' ? 'ws' : 'sse'}`} aria-label={connStatus.text}>
               <span className="status-dot on"></span>
-              <span>{connStatus.text}</span>
-            </>
+              <span className="status-tooltip">{connStatus.text}</span>
+            </span>
           ) : (
             <span
               className="conn-error-icon"

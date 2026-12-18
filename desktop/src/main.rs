@@ -409,9 +409,14 @@ struct TrayMenuItems {
     status: MenuItem<tauri::Wry>,
     unread: MenuItem<tauri::Wry>,
     toggle: MenuItem<tauri::Wry>,
+    menu: Menu<tauri::Wry>,
+    reconnect: MenuItem<tauri::Wry>,
+    separator2: PredefinedMenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
     translations: crate::i18n::TrayTranslations,
     last_status: std::sync::Mutex<String>,
     last_unread: std::sync::Mutex<String>,
+    last_connected: std::sync::Mutex<Option<bool>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -712,28 +717,52 @@ fn window_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
+fn set_tray_reconnect_visible(tray_items: &TrayMenuItems, visible: bool) {
+    let _ = tray_items.menu.remove(&tray_items.reconnect);
+    if visible {
+        let _ = tray_items.menu.remove(&tray_items.separator2);
+        let _ = tray_items.menu.remove(&tray_items.quit);
+        if let Err(e) = tray_items.menu.append(&tray_items.reconnect) {
+            log::warn!("[tray] Failed to append reconnect item: {}", e);
+        }
+        if let Err(e) = tray_items.menu.append(&tray_items.separator2) {
+            log::warn!("[tray] Failed to append tray separator: {}", e);
+        }
+        if let Err(e) = tray_items.menu.append(&tray_items.quit) {
+            log::warn!("[tray] Failed to append quit item: {}", e);
+        }
+    }
+}
+
 #[tauri::command]
 fn update_tray_status(tray_items: tauri::State<'_, TrayMenuItems>, connected: bool, mode: Option<String>, error: Option<String>) {
     let text = if let Some(ref err) = error {
         let truncated: String = err.chars().take(30).collect();
         let display = if err.chars().count() > 30 { format!("{truncated}…") } else { err.clone() };
-        format!("● Error: {display}")
+        format!("{}{}", tray_items.translations.error_prefix, display)
     } else if connected {
         match mode.as_deref() {
-            Some("sse") => "● Connected (SSE)".to_string(),
-            Some("ws") => "● Connected (WebSocket)".to_string(),
-            _ => "● Connected (Poll)".to_string(),
+            Some("sse") => tray_items.translations.connected_sse.clone(),
+            Some("ws") => tray_items.translations.connected_ws.clone(),
+            _ => tray_items.translations.connected_poll.clone(),
         }
     } else {
         tray_items.translations.connecting.clone()
     };
-    let mut last = tray_items.last_status.lock().unwrap_or_else(|e| e.into_inner());
-    if *last == text {
-        return;
+    {
+        let mut last = tray_items.last_status.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != text {
+            *last = text.clone();
+            drop(last);
+            let _ = tray_items.status.set_text(&text);
+        }
     }
-    *last = text.clone();
-    drop(last);
-    let _ = tray_items.status.set_text(&text);
+    let mut last_connected = tray_items.last_connected.lock().unwrap_or_else(|e| e.into_inner());
+    if *last_connected != Some(connected) {
+        *last_connected = Some(connected);
+        drop(last_connected);
+        set_tray_reconnect_visible(&tray_items, !connected);
+    }
 }
 
 #[tauri::command]
@@ -741,7 +770,7 @@ fn update_tray_unread(tray_items: tauri::State<'_, TrayMenuItems>, count: usize)
     let text = if count == 0 {
         tray_items.translations.no_unread.clone()
     } else {
-        format!("Unread: {}", count)
+        tray_items.translations.unread.replace("{count}", &count.to_string())
     };
     let mut last = tray_items.last_unread.lock().unwrap_or_else(|e| e.into_inner());
     if *last == text {
@@ -1298,14 +1327,6 @@ fn main() {
 
             let initial_status = tray_i18n.connecting.clone();
             let initial_unread = tray_i18n.no_unread.clone();
-            app.manage(TrayMenuItems {
-                status: status_item,
-                unread: unread_item,
-                toggle: toggle_item,
-                translations: tray_i18n,
-                last_status: std::sync::Mutex::new(initial_status),
-                last_unread: std::sync::Mutex::new(initial_unread),
-            });
 
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
@@ -1349,6 +1370,20 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            app.manage(TrayMenuItems {
+                status: status_item,
+                unread: unread_item,
+                toggle: toggle_item,
+                menu,
+                reconnect: reconnect_item,
+                separator2,
+                quit: quit_item,
+                translations: tray_i18n,
+                last_status: std::sync::Mutex::new(initial_status),
+                last_unread: std::sync::Mutex::new(initial_unread),
+                last_connected: std::sync::Mutex::new(Some(false)),
+            });
 
             // Register global shortcut: Win+Space to toggle window
             use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
