@@ -9,6 +9,9 @@ use std::sync::Mutex;
 const MAX_MESSAGES: usize = 15000;
 const BODY_PREVIEW_CHARS: usize = 300;
 
+const MESSAGE_SELECT: &str = "m.id, m.title, m.body, m.level, m.received_at, m.read, m.flagged, m.tags, m.priority, m.url, m.attachment, m.format, m.local_image_path, m.topic_id, m.topic_name, m.topic_display_name, m.topic_description, COALESCE(ti.icon, m.topic_icon)";
+const MESSAGE_FROM: &str = "FROM messages m LEFT JOIN topic_icons ti ON ti.id = m.topic_icon_id";
+
 /// Lock a mutex, recovering from poisoning instead of panicking.
 fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -89,6 +92,95 @@ fn db_path() -> PathBuf {
     dir.join("messages.db")
 }
 
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({})", table);
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let mut rows = match stmt.query([]) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if row.get::<_, String>(1).map(|name| name == column).unwrap_or(false) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn icon_id_for(icon: &str) -> String {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, icon.as_bytes()).to_string()
+}
+
+fn ensure_icon(conn: &Connection, icon: Option<&str>) -> Option<String> {
+    let icon = icon.filter(|value| !value.is_empty())?;
+    let id = icon_id_for(icon);
+    if let Err(e) = conn.execute(
+        "INSERT OR IGNORE INTO topic_icons (id, icon) VALUES (?1, ?2)",
+        params![id.as_str(), icon],
+    ) {
+        warn!("[db] Failed to store topic icon: {}", e);
+        return None;
+    }
+    Some(id)
+}
+
+fn migrate_topic_icons(conn: &Connection) -> usize {
+    let rows: Vec<(String, String)> = match conn.prepare(
+        "SELECT id, topic_icon FROM messages WHERE topic_icon IS NOT NULL AND topic_icon != ''",
+    ) {
+        Ok(mut stmt) => match stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) {
+            Ok(rows) => rows.filter_map(|row| row.ok()).collect(),
+            Err(e) => {
+                warn!("[db] Failed to read legacy topic icons: {}", e);
+                return 0;
+            }
+        },
+        Err(e) => {
+            warn!("[db] Failed to prepare legacy topic icon query: {}", e);
+            return 0;
+        }
+    };
+    if rows.is_empty() {
+        return 0;
+    }
+    if let Err(e) = conn.execute_batch("BEGIN") {
+        warn!("[db] Failed to begin topic icon migration: {}", e);
+        return 0;
+    }
+    let result = (|| -> rusqlite::Result<()> {
+        let mut icon_stmt = conn.prepare("INSERT OR IGNORE INTO topic_icons (id, icon) VALUES (?1, ?2)")?;
+        let mut update_stmt = conn.prepare("UPDATE messages SET topic_icon_id = ?1, topic_icon = NULL WHERE id = ?2")?;
+        for (message_id, icon) in &rows {
+            let icon_id = icon_id_for(icon);
+            icon_stmt.execute(params![icon_id.as_str(), icon])?;
+            update_stmt.execute(params![icon_id.as_str(), message_id])?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            if let Err(e) = conn.execute_batch("COMMIT") {
+                warn!("[db] Failed to commit topic icon migration: {}", e);
+                let _ = conn.execute_batch("ROLLBACK");
+                return 0;
+            }
+            rows.len()
+        }
+        Err(e) => {
+            warn!("[db] Failed to migrate topic icons: {}", e);
+            let _ = conn.execute_batch("ROLLBACK");
+            0
+        }
+    }
+}
+
 fn init_db(conn: &Connection) {
     debug!("[db] Initializing database schema");
     if let Err(e) = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") {
@@ -113,11 +205,31 @@ fn init_db(conn: &Connection) {
             topic_name TEXT,
             topic_display_name TEXT,
             topic_description TEXT,
-            topic_icon TEXT
+            topic_icon TEXT,
+            topic_icon_id TEXT
+        );
+        CREATE TABLE IF NOT EXISTS topic_icons (
+            id TEXT PRIMARY KEY,
+            icon TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_messages_received_at ON messages(received_at);",
     )
     .expect("failed to create messages table");
+    if !column_exists(conn, "messages", "topic_icon_id") {
+        if let Err(e) = conn.execute("ALTER TABLE messages ADD COLUMN topic_icon_id TEXT", []) {
+            warn!("[db] Failed to add topic_icon_id column: {}", e);
+        }
+    }
+    let migrated = migrate_topic_icons(conn);
+    if migrated > 0 {
+        info!("[db] Migrated {} legacy topic icons", migrated);
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            warn!("[db] Failed to vacuum after icon migration: {}", e);
+        }
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
+            warn!("[db] Failed to checkpoint after icon migration: {}", e);
+        }
+    }
 }
 
 fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<LocalMessage> {
@@ -143,6 +255,43 @@ fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<LocalMessage> {
     })
 }
 
+fn insert_row(conn: &Connection, clause: &str, msg: &LocalMessage, received_at: &str) -> rusqlite::Result<usize> {
+    let icon_id = ensure_icon(conn, msg.topic_icon.as_deref());
+    let sql = format!(
+        "INSERT {} INTO messages (
+            id, title, body, level, received_at, read, flagged,
+            tags, priority, url, attachment, format,
+            local_image_path, topic_id, topic_name, topic_display_name, topic_description,
+            topic_icon, topic_icon_id
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        clause
+    );
+    conn.execute(
+        &sql,
+        params![
+            msg.id,
+            msg.title,
+            msg.body,
+            msg.level,
+            received_at,
+            msg.read as i32,
+            msg.flagged as i32,
+            msg.tags,
+            msg.priority,
+            msg.url,
+            msg.attachment,
+            msg.format,
+            msg.local_image_path,
+            msg.topic_id,
+            msg.topic_name,
+            msg.topic_display_name,
+            msg.topic_description,
+            Option::<&str>::None,
+            icon_id,
+        ],
+    )
+}
+
 pub struct MessageStore {
     conn: Mutex<Connection>,
     pub has_new: AtomicBool,
@@ -155,6 +304,10 @@ impl MessageStore {
         let path = db_path();
         info!("[db] Opening database: {:?}", path);
         let conn = Connection::open(&path).expect("failed to open messages.db");
+        Self::from_conn(conn)
+    }
+
+    fn from_conn(conn: Connection) -> Self {
         init_db(&conn);
         let count = conn
             .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0))
@@ -292,7 +445,11 @@ impl MessageStore {
         let mut icons_by_message: HashMap<String, String> = HashMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT topic_id, topic_icon FROM messages WHERE topic_id IS NOT NULL AND topic_icon IS NOT NULL AND topic_icon != ''",
+            "SELECT DISTINCT m.topic_id, COALESCE(ti.icon, m.topic_icon)
+             FROM messages m LEFT JOIN topic_icons ti ON ti.id = m.topic_icon_id
+             WHERE m.topic_id IS NOT NULL
+               AND COALESCE(ti.icon, m.topic_icon) IS NOT NULL
+               AND COALESCE(ti.icon, m.topic_icon) != ''",
         ) {
             if let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -303,7 +460,11 @@ impl MessageStore {
             }
         }
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, topic_icon FROM messages WHERE topic_id IS NULL AND topic_icon IS NOT NULL AND topic_icon != ''",
+            "SELECT m.id, COALESCE(ti.icon, m.topic_icon)
+             FROM messages m LEFT JOIN topic_icons ti ON ti.id = m.topic_icon_id
+             WHERE m.topic_id IS NULL
+               AND COALESCE(ti.icon, m.topic_icon) IS NOT NULL
+               AND COALESCE(ti.icon, m.topic_icon) != ''",
         ) {
             if let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -409,33 +570,7 @@ impl MessageStore {
     pub fn add(&self, msg: LocalMessage) -> bool {
         let conn = lock_mutex(&self.conn);
         debug!("[db] Adding message: id={}", msg.id);
-        let inserted = match conn.execute(
-            "INSERT OR IGNORE INTO messages (
-                id, title, body, level, received_at, read, flagged,
-                tags, priority, url, attachment, format,
-                local_image_path, topic_id, topic_name, topic_display_name, topic_description, topic_icon
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-            params![
-                msg.id,
-                msg.title,
-                msg.body,
-                msg.level,
-                msg.received_at,
-                msg.read as i32,
-                msg.flagged as i32,
-                msg.tags,
-                msg.priority,
-                msg.url,
-                msg.attachment,
-                msg.format,
-                msg.local_image_path,
-                msg.topic_id,
-                msg.topic_name,
-                msg.topic_display_name,
-                msg.topic_description,
-                msg.topic_icon,
-            ],
-        ) {
+        let inserted = match insert_row(&conn, "OR IGNORE", &msg, &msg.received_at) {
             Ok(changed) => changed > 0,
             Err(e) => {
                 error!("[db] Failed to insert message: id={}: {}", msg.id, e);
@@ -467,8 +602,9 @@ impl MessageStore {
     pub fn get_all(&self) -> Vec<LocalMessage> {
         debug!("[db] Loading all messages");
         let conn = lock_mutex(&self.conn);
+        let sql = format!("SELECT {} {} ORDER BY m.received_at DESC", MESSAGE_SELECT, MESSAGE_FROM);
         let mut stmt = conn
-            .prepare("SELECT id, title, body, level, received_at, read, flagged, tags, priority, url, attachment, format, local_image_path, topic_id, topic_name, topic_display_name, topic_description, topic_icon FROM messages ORDER BY received_at DESC")
+            .prepare(&sql)
             .expect("failed to prepare get_all");
         stmt.query_map([], row_to_message)
             .expect("failed to query messages")
@@ -506,8 +642,9 @@ impl MessageStore {
         let conn = lock_mutex(&self.conn);
         // Query first
         let msg = {
+            let sql = format!("SELECT {} {} WHERE m.id = ?1", MESSAGE_SELECT, MESSAGE_FROM);
             let mut stmt = match conn
-                .prepare("SELECT id, title, body, level, received_at, read, flagged, tags, priority, url, attachment, format, local_image_path, topic_id, topic_name, topic_display_name, topic_description, topic_icon FROM messages WHERE id = ?1")
+                .prepare(&sql)
             {
                 Ok(stmt) => stmt,
                 Err(e) => {
@@ -536,70 +673,10 @@ impl MessageStore {
     pub fn insert_at(&self, msg: LocalMessage, index: usize) {
         debug!("[db] Insert at index {}: id={}", index, msg.id);
         let conn = lock_mutex(&self.conn);
-        if index == 0 {
-            // Insert at the top: set received_at to now so it sorts first
-            let effective_received_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-            if let Err(e) = conn.execute(
-                "INSERT OR REPLACE INTO messages (
-                    id, title, body, level, received_at, read, flagged,
-                    tags, priority, url, attachment, format,
-                    local_image_path, topic_id, topic_name, topic_display_name, topic_icon
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                params![
-                    msg.id,
-                    msg.title,
-                    msg.body,
-                    msg.level,
-                    effective_received_at,
-                    msg.read as i32,
-                    msg.flagged as i32,
-                    msg.tags,
-                    msg.priority,
-                    msg.url,
-                    msg.attachment,
-                    msg.format,
-                    msg.local_image_path,
-                    msg.topic_id,
-                    msg.topic_name,
-                    msg.topic_display_name,
-                    msg.topic_icon,
-                ],
-            ) {
-                error!("[db] Failed to insert message at index {}: id={}: {}", index, msg.id, e);
-            }
-        } else {
-            // Insert at a specific position: use current time to ensure unique, valid timestamp
-            let effective_received_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-            if let Err(e) = conn.execute(
-                "INSERT OR REPLACE INTO messages (
-                    id, title, body, level, received_at, read, flagged,
-                    tags, priority, url, attachment, format,
-                    local_image_path, topic_id, topic_name, topic_display_name, topic_icon
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                params![
-                    msg.id,
-                    msg.title,
-                    msg.body,
-                    msg.level,
-                    effective_received_at,
-                    msg.read as i32,
-                    msg.flagged as i32,
-                    msg.tags,
-                    msg.priority,
-                    msg.url,
-                    msg.attachment,
-                    msg.format,
-                    msg.local_image_path,
-                    msg.topic_id,
-                    msg.topic_name,
-                    msg.topic_display_name,
-                    msg.topic_icon,
-                ],
-            ) {
-                error!("[db] Failed to insert message at index {}: id={}: {}", index, msg.id, e);
-            }
+        let effective_received_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        if let Err(e) = insert_row(&conn, "OR REPLACE", &msg, &effective_received_at) {
+            error!("[db] Failed to insert message at index {}: id={}: {}", index, msg.id, e);
         }
-        // Enforce max messages
         if let Err(e) = conn.execute(
             "DELETE FROM messages WHERE id IN (
                 SELECT id FROM messages ORDER BY received_at DESC LIMIT -1 OFFSET ?1
@@ -640,7 +717,6 @@ impl MessageStore {
     pub fn restore(&self, new_msgs: Vec<LocalMessage>) {
         info!("[db] Restore {} messages", new_msgs.len());
         let conn = lock_mutex(&self.conn);
-        // Wrap in a transaction for performance (single fsync instead of one per insert)
         if let Err(e) = conn.execute("BEGIN", []) {
             error!("[db] Failed to begin transaction for restore: {}", e);
             return;
@@ -648,44 +724,12 @@ impl MessageStore {
         if let Err(e) = conn.execute("DELETE FROM messages", []) {
             error!("[db] Failed to clear messages before restore: {}", e);
         }
-        let mut stmt = match conn.prepare(
-            "INSERT INTO messages (
-                id, title, body, level, received_at, read, flagged,
-                tags, priority, url, attachment, format,
-                local_image_path, topic_id, topic_name, topic_display_name, topic_icon
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                error!("[db] Failed to prepare restore insert: {}", e);
-                let _ = conn.execute("ROLLBACK", []);
-                return;
-            }
-        };
         let mut count = 0usize;
         for m in &new_msgs {
             if count >= MAX_MESSAGES {
                 break;
             }
-            if let Err(e) = stmt.execute(params![
-                m.id,
-                m.title,
-                m.body,
-                m.level,
-                m.received_at,
-                m.read as i32,
-                m.flagged as i32,
-                m.tags,
-                m.priority,
-                m.url,
-                m.attachment,
-                m.format,
-                m.local_image_path,
-                m.topic_id,
-                m.topic_name,
-                m.topic_display_name,
-                m.topic_icon,
-            ]) {
+            if let Err(e) = insert_row(&conn, "", m, &m.received_at) {
                 warn!("[db] Failed to restore message: id={}: {}", m.id, e);
             }
             count += 1;
@@ -718,5 +762,116 @@ impl MessageStore {
     /// Returns true if new messages arrived since last check, and resets the flag.
     pub fn drain_has_new(&self) -> bool {
         self.has_new.swap(false, Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_message(id: &str, body: &str, icon: Option<&str>) -> LocalMessage {
+        LocalMessage {
+            id: id.to_string(),
+            title: format!("title {id}"),
+            body: body.to_string(),
+            level: "info".to_string(),
+            received_at: format!("2026-01-01 00:00:0{}", id.len() % 10),
+            read: false,
+            flagged: false,
+            tags: None,
+            priority: None,
+            url: None,
+            attachment: None,
+            format: Some("text".to_string()),
+            local_image_path: None,
+            topic_id: icon.map(|_| "topic-1".to_string()),
+            topic_name: Some("Topic".to_string()),
+            topic_display_name: None,
+            topic_description: None,
+            topic_icon: icon.map(|value| value.to_string()),
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_topic_icons_into_normalized_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                level TEXT NOT NULL DEFAULT '',
+                received_at TEXT NOT NULL,
+                read INTEGER NOT NULL DEFAULT 0,
+                flagged INTEGER NOT NULL DEFAULT 0,
+                tags TEXT,
+                priority INTEGER,
+                url TEXT,
+                attachment TEXT,
+                format TEXT,
+                local_image_path TEXT,
+                topic_id TEXT,
+                topic_name TEXT,
+                topic_display_name TEXT,
+                topic_description TEXT,
+                topic_icon TEXT
+            );
+            INSERT INTO messages (id, title, body, received_at, topic_id, topic_icon)
+            VALUES ('a', 't1', 'b1', '2026-01-01 00:00:01', 'topic-1', 'ICON'),
+                   ('b', 't2', 'b2', '2026-01-01 00:00:02', 'topic-1', 'ICON');",
+        )
+        .unwrap();
+        let store = MessageStore::from_conn(conn);
+        let all = store.get_all();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|m| m.topic_icon.as_deref() == Some("ICON")));
+        let conn = lock_mutex(&store.conn);
+        let icons: i64 = conn.query_row("SELECT COUNT(*) FROM topic_icons", [], |r| r.get(0)).unwrap();
+        let legacy: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE topic_icon IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        let linked: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE topic_icon_id IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((icons, legacy, linked), (1, 0, 2));
+    }
+
+    #[test]
+    fn snapshot_truncates_bodies_and_dedupes_icons() {
+        let store = MessageStore::from_conn(Connection::open_in_memory().unwrap());
+        let long_body = format!("{}TAIL_TOKEN", "x".repeat(400));
+        assert!(store.add(test_message("long", &long_body, Some("ICON"))));
+        assert!(store.add(test_message("short", "short body", Some("ICON"))));
+
+        let snapshot = store.ui_snapshot();
+        assert_eq!(snapshot.revision, 2);
+        assert_eq!(snapshot.icons.len(), 1);
+        let long = snapshot.messages.iter().find(|m| m.id == "long").unwrap();
+        assert!(!long.body_loaded);
+        assert_eq!(long.body.chars().count(), BODY_PREVIEW_CHARS);
+        assert!(!long.body.contains("TAIL_TOKEN"));
+        let short = snapshot.messages.iter().find(|m| m.id == "short").unwrap();
+        assert!(short.body_loaded);
+        assert_eq!(short.body, "short body");
+
+        assert!(store.search("tail_token").contains(&"long".to_string()));
+        let bodies = store.bodies_for_ids(&["long".to_string()]);
+        assert_eq!(bodies.get("long").map(String::as_str), Some(long_body.as_str()));
+    }
+
+    #[test]
+    fn batch_mutations_update_rows_and_count() {
+        let store = MessageStore::from_conn(Connection::open_in_memory().unwrap());
+        assert!(store.add(test_message("a", "body a", Some("ICON"))));
+        assert!(store.add(test_message("b", "body b", Some("ICON"))));
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(store.mark_many_read(&ids), 2);
+        assert!(store.get_all().iter().all(|m| m.read));
+        assert_eq!(store.delete_many(&["a".to_string()]), 1);
+        assert_eq!(store.get_all().len(), 1);
+        assert_eq!(store.message_count.load(Ordering::Relaxed), 1);
+        let conn = lock_mutex(&store.conn);
+        let icons: i64 = conn.query_row("SELECT COUNT(*) FROM topic_icons", [], |r| r.get(0)).unwrap();
+        assert_eq!(icons, 1);
     }
 }
