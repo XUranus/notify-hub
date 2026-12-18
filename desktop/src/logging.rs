@@ -21,12 +21,9 @@ impl Log for RuntimeLogger {
             return;
         }
         if record.level() == Level::Info {
-            let target = record.target();
-            if target.starts_with("dbus") || target.starts_with("zbus") || target.starts_with("notify_rust") {
-                let level = *self.level.lock().unwrap_or_else(|e| e.into_inner());
-                if level == LevelFilter::Info {
-                    return;
-                }
+            let level = *self.level.lock().unwrap_or_else(|e| e.into_inner());
+            if level == LevelFilter::Info && !record.target().starts_with("notifyhub_client") {
+                return;
             }
         }
         if let Ok(mut file) = self.file.lock() {

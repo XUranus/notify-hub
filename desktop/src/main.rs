@@ -221,6 +221,26 @@ fn get_messages_revision(store: tauri::State<'_, Arc<MessageStore>>) -> u64 {
 }
 
 #[tauri::command]
+fn get_message_bodies(ids: Vec<String>, store: tauri::State<'_, Arc<MessageStore>>) -> std::collections::HashMap<String, String> {
+    store.bodies_for_ids(&ids)
+}
+
+#[tauri::command]
+fn search_messages(query: String, store: tauri::State<'_, Arc<MessageStore>>) -> Vec<String> {
+    store.search(&query)
+}
+
+#[tauri::command]
+fn mark_messages_read(ids: Vec<String>, store: tauri::State<'_, Arc<MessageStore>>) -> usize {
+    store.mark_many_read(&ids)
+}
+
+#[tauri::command]
+fn delete_messages(ids: Vec<String>, store: tauri::State<'_, Arc<MessageStore>>) -> usize {
+    store.delete_many(&ids)
+}
+
+#[tauri::command]
 fn mark_as_read(id: String, store: tauri::State<'_, Arc<MessageStore>>) {
     store.mark_as_read(&id);
 }
@@ -1371,6 +1391,10 @@ fn main() {
             set_connection_mode,
             get_messages,
             get_messages_revision,
+            get_message_bodies,
+            search_messages,
+            mark_messages_read,
+            delete_messages,
             mark_as_read,
             toggle_flag,
             delete_message_undo,

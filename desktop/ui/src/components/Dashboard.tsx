@@ -420,7 +420,7 @@ const CardSlot = React.memo(function CardSlot({ m, top, isSelectMode, isSelected
 const CARD_EST_HEIGHT = 150  // initial estimate for card height before measurement
 
 export function Dashboard({ app }: Props) {
-  const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, MSG_HEIGHT, fontScale, newMsgIds } = app
+  const { T, showToast, invoke, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic, loadMessageBodies, MSG_HEIGHT, fontScale, newMsgIds } = app
 
   const [scrollTop, setScrollTop] = useState(0)
   const [cardScrollTop, setCardScrollTop] = useState(0)
@@ -588,6 +588,16 @@ export function Dashboard({ app }: Props) {
     return { startIndex, endIndex }
   }, [isCardsView, displayMessages.length, cardMetrics, cardScrollTop, containerHeight])
 
+  useEffect(() => {
+    if (!isCardsView || displayMessages.length === 0) return
+    const ids: string[] = []
+    for (let i = cardVirtualRange.startIndex; i < cardVirtualRange.endIndex; i++) {
+      const m = displayMessages[i]
+      if (m && m.body_loaded === false) ids.push(m.id)
+    }
+    if (ids.length > 0) loadMessageBodies(ids)
+  }, [isCardsView, displayMessages, cardVirtualRange.startIndex, cardVirtualRange.endIndex, loadMessageBodies])
+
   // ── View transition: fade out → switch → fade in ──
   useEffect(() => {
     if (prevViewRef.current !== app.viewMode) {
@@ -648,7 +658,7 @@ export function Dashboard({ app }: Props) {
     if (card) {
       const id = card.dataset.id
       const msg = app.allMessages.find((m: Message) => m.id === id)
-      if (msg) { if (!msg.read) app.markAsRead(msg.id); app.setDetailMsg(msg) }
+      if (msg) { if (!msg.read) app.markAsRead(msg.id); app.openDetail(msg) }
     }
   }, [app, invoke])
 

@@ -13,7 +13,7 @@ const invoke = window.__TAURI_INTERNALS__.invoke as (cmd: string, args?: Record<
 
 // ── Types ──
 export interface Message {
-  id: string; title: string; body: string; level: string; read: boolean; flagged: boolean
+  id: string; title: string; body: string; body_loaded?: boolean; level: string; read: boolean; flagged: boolean
   tags: string | null; channel: string | null; topic_id: string | null; topic_name: string | null
   topic_display_name: string | null; topic_description: string | null; topic_icon: string | null; url: string | null
   attachment: string | null; format: string | null; priority: string | null
@@ -170,6 +170,7 @@ export function useApp() {
   const [allMessages, setAllMessages] = useState<Message[]>([])
   const allMessagesRef = useRef<Message[]>([])
   const syncRevisionRef = useRef(0)
+  const bodyLoadingRef = useRef<Set<string>>(new Set())
   // Keep ref in sync
   useEffect(() => { allMessagesRef.current = allMessages }, [allMessages])
   const unreadCount = useMemo(
@@ -179,6 +180,7 @@ export function useApp() {
   useEffect(() => { invoke('update_tray_unread', { count: unreadCount }) }, [unreadCount])
   const [currentFilter, setCurrentFilter] = useState('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchMatches, setSearchMatches] = useState<{ query: string; ids: Set<string> } | null>(null)
   const [showSearch, setShowSearch] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [selectMode, setSelectMode] = useState(false)
@@ -232,13 +234,34 @@ export function useApp() {
   }, [])
 
   // ── Filtered Messages ──
+  useEffect(() => {
+    const query = searchQuery.trim()
+    if (!query) {
+      setSearchMatches(null)
+      return
+    }
+    setSearchMatches(prev => (prev?.query === searchQuery ? prev : null))
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const ids = await invoke('search_messages', { query }) as string[]
+        if (!cancelled) setSearchMatches({ query: searchQuery, ids: new Set(ids) })
+      } catch {}
+    }, 120)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [searchQuery, allMessages.length])
+
   const getFilteredMessages = useCallback(() => {
+    const query = searchQuery.trim().toLowerCase()
+    const serverMatches = searchMatches && searchMatches.query === searchQuery ? searchMatches.ids : null
     return allMessages.filter(m => {
-      const matchesSearch = !searchQuery || (m.title || '').toLowerCase().includes(searchQuery) || (m.body || '').toLowerCase().includes(searchQuery)
+      const matchesSearch = !query || (serverMatches
+        ? serverMatches.has(m.id)
+        : ((m.title || '').toLowerCase().includes(query) || (m.body || '').toLowerCase().includes(query)))
       const matchesFilter = currentFilter === 'all' || (currentFilter === 'unread' && !m.read) || (currentFilter === 'read' && m.read) || (currentFilter === 'flagged' && m.flagged)
       return matchesSearch && matchesFilter
     })
-  }, [allMessages, searchQuery, currentFilter])
+  }, [allMessages, searchQuery, searchMatches, currentFilter])
 
   // ── Topic Grouping ──
   const groupMessagesByTopic = useCallback((messages: Message[]): TopicGroup[] => {
@@ -274,15 +297,76 @@ export function useApp() {
     newMsgTimer.current = window.setTimeout(() => setNewMsgIds(new Set()), 500)
   }, [])
 
+  const mergeBodies = useCallback((bodies: Record<string, string>) => {
+    if (!bodies || Object.keys(bodies).length === 0) return
+    const apply = (list: Message[]) => {
+      let changed = false
+      const next = list.map(m => {
+        if (m.body_loaded !== false) return m
+        const body = bodies[m.id]
+        if (typeof body !== 'string') return m
+        changed = true
+        return { ...m, body, body_loaded: true }
+      })
+      return changed ? next : list
+    }
+    setAllMessages(prev => {
+      const next = apply(prev)
+      if (next !== prev) allMessagesRef.current = next
+      return next
+    })
+    setDetailMsg(prev => {
+      if (!prev || prev.body_loaded !== false) return prev
+      const body = bodies[prev.id]
+      return typeof body === 'string' ? { ...prev, body, body_loaded: true } : prev
+    })
+  }, [])
+
+  const loadMessageBodies = useCallback(async (ids: string[]) => {
+    const targets = Array.from(new Set(ids)).filter(id => !bodyLoadingRef.current.has(id))
+    if (targets.length === 0) return
+    targets.forEach(id => bodyLoadingRef.current.add(id))
+    try {
+      const bodies = await invoke('get_message_bodies', { ids: targets }) as Record<string, string>
+      mergeBodies(bodies || {})
+    } catch {} finally {
+      targets.forEach(id => bodyLoadingRef.current.delete(id))
+    }
+  }, [invoke, mergeBodies])
+
+  const openDetail = useCallback(async (msg: Message) => {
+    let next = msg
+    if (msg.body_loaded === false) {
+      try {
+        const bodies = await invoke('get_message_bodies', { ids: [msg.id] }) as Record<string, string>
+        const body = bodies?.[msg.id]
+        if (typeof body === 'string') {
+          next = { ...msg, body, body_loaded: true }
+          mergeBodies(bodies)
+        }
+      } catch {}
+    }
+    setDetailMsg(next)
+  }, [invoke, mergeBodies])
+
   const refreshMessages = useCallback(async () => {
     try {
       const oldIds = new Set(allMessagesRef.current.map((m: Message) => m.id))
+      const oldById = new Map(allMessagesRef.current.map((m: Message) => [m.id, m]))
       const snapshot = await invoke('get_messages') as MessageSnapshot
       const icons = snapshot?.icons || {}
-      const msgs: Message[] = (snapshot?.messages || []).map((m: any) => ({
-        ...m,
-        topic_icon: m.topic_icon_key ? (icons[m.topic_icon_key] ?? null) : null,
-      }))
+      const msgs: Message[] = (snapshot?.messages || []).map((m: any) => {
+        const old = oldById.get(m.id)
+        const loaded = m.body_loaded !== false
+        const keepLoaded = !loaded && old?.body_loaded === true
+        return {
+          ...m,
+          body: keepLoaded ? old!.body : m.body,
+          body_loaded: loaded || keepLoaded,
+          topic_icon: m.topic_icon_key ? (icons[m.topic_icon_key] ?? null) : null,
+        }
+      })
+      bodyLoadingRef.current.clear()
       allMessagesRef.current = msgs
       syncRevisionRef.current = snapshot?.revision ?? 0
       setAllMessages(msgs)
@@ -297,7 +381,8 @@ export function useApp() {
       syncRevisionRef.current = revision
     }
     if (allMessagesRef.current.some((m: Message) => m.id === msg.id)) return
-    const next = [msg, ...allMessagesRef.current]
+    const fullMsg: Message = { ...msg, body_loaded: true }
+    const next = [fullMsg, ...allMessagesRef.current]
     allMessagesRef.current = next
     setAllMessages(next)
     markNewMessages(new Set([msg.id]))
@@ -338,13 +423,14 @@ export function useApp() {
     const targets = topicId
       ? allMessages.filter(m => (m.topic_id || '__no_topic__') === topicId && !m.read)
       : allMessages.filter(m => !m.read)
-    for (const m of targets) { await invoke('mark_as_read', { id: m.id }) }
+    const ids = targets.map(m => m.id)
+    if (ids.length > 0) await invoke('mark_messages_read', { ids })
     if (topicId) {
       setAllMessages(prev => prev.map(m => (m.topic_id || '__no_topic__') === topicId ? { ...m, read: true } : m))
     } else {
       setAllMessages(prev => prev.map(m => ({ ...m, read: true })))
     }
-  }, [allMessages])
+  }, [allMessages, invoke])
 
   const clearAll = useCallback(async () => {
     await invoke('clear_messages'); setAllMessages([])
@@ -352,23 +438,23 @@ export function useApp() {
 
   const deleteSelected = useCallback(async () => {
     const ids = Array.from(selectedIds)
-    for (const id of ids) await invoke('delete_message', { id })
+    if (ids.length > 0) await invoke('delete_messages', { ids })
     setSelectedIds(new Set()); setSelectMode(false); refreshMessages()
-  }, [selectedIds, refreshMessages])
+  }, [selectedIds, refreshMessages, invoke])
 
   const deleteTopic = useCallback(async (topicId: string) => {
     try { await invoke('delete_topic', { id: topicId }) } catch { /* topic may already be gone on server */ }
     const ids = allMessages.filter(m => m.topic_id === topicId).map(m => m.id)
-    for (const id of ids) await invoke('delete_message', { id })
+    if (ids.length > 0) await invoke('delete_messages', { ids })
     setAllMessages(prev => prev.filter(m => m.topic_id !== topicId))
     setTopicDetailKey(null)
-  }, [allMessages])
+  }, [allMessages, invoke])
 
   const clearTopicMessages = useCallback(async (topicId: string) => {
     const ids = allMessages.filter(m => m.topic_id === topicId).map(m => m.id)
-    for (const id of ids) await invoke('delete_message', { id })
+    if (ids.length > 0) await invoke('delete_messages', { ids })
     setAllMessages(prev => prev.filter(m => m.topic_id !== topicId))
-  }, [allMessages])
+  }, [allMessages, invoke])
 
   // ── Delete Modal ──
   const showDeleteConfirm = useCallback((text: string, callback: () => void) => {
@@ -496,7 +582,7 @@ export function useApp() {
     detailMsg, topicDetailKey,
     setCurrentFilter, setSearchQuery, setShowSearch, setSelectedIds, setSelectMode, setDetailMsg, setTopicDetailKey,
     // Actions
-    refreshMessages, markAsRead, toggleFlag, deleteWithUndo, undoDelete, markAllRead, clearAll, deleteSelected, deleteTopic, clearTopicMessages,
+    refreshMessages, loadMessageBodies, openDetail, markAsRead, toggleFlag, deleteWithUndo, undoDelete, markAllRead, clearAll, deleteSelected, deleteTopic, clearTopicMessages,
     // Helpers
     escHtml, formatRelativeTime, parseTags, parseAttachment, getFilteredMessages, groupMessagesByTopic,
     // Constants

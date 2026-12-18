@@ -53,6 +53,7 @@ export interface Message {
   id: string
   title: string
   body: string
+  body_loaded?: boolean
   level: string
   read: boolean
   flagged: boolean
@@ -96,6 +97,10 @@ export const api = {
   logout: () => invoke('logout'),
 
   getMessages: () => invoke<MessageSnapshot>('get_messages'),
+  getMessageBodies: (ids: string[]) => invoke<Record<string, string>>('get_message_bodies', { ids }),
+  searchMessages: (query: string) => invoke<string[]>('search_messages', { query }),
+  markMessagesRead: (ids: string[]) => invoke<number>('mark_messages_read', { ids }),
+  deleteMessages: (ids: string[]) => invoke<number>('delete_messages', { ids }),
   markAsRead: (id: string) => invoke('mark_as_read', { id }),
   toggleFlag: (id: string) => invoke('toggle_flag', { id }),
   deleteMessageUndo: (id: string) => invoke('delete_message_undo', { id }),

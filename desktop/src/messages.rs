@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const MAX_MESSAGES: usize = 15000;
+const BODY_PREVIEW_CHARS: usize = 300;
 
 /// Lock a mutex, recovering from poisoning instead of panicking.
 fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -55,6 +56,7 @@ pub struct UiMessage {
     pub id: String,
     pub title: String,
     pub body: String,
+    pub body_loaded: bool,
     pub level: String,
     pub read: bool,
     pub flagged: bool,
@@ -170,14 +172,202 @@ impl MessageStore {
         self.inserted_revision.load(Ordering::Relaxed)
     }
 
+    pub fn bodies_for_ids(&self, ids: &[String]) -> HashMap<String, String> {
+        let conn = lock_mutex(&self.conn);
+        let mut result = HashMap::with_capacity(ids.len());
+        let mut stmt = match conn.prepare("SELECT body FROM messages WHERE id = ?1") {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                warn!("[db] Failed to prepare body lookup: {}", e);
+                return result;
+            }
+        };
+        for id in ids {
+            if let Ok(body) = stmt.query_row(params![id], |row| row.get::<_, String>(0)) {
+                result.insert(id.clone(), body);
+            }
+        }
+        result
+    }
+
+    pub fn search(&self, query: &str) -> Vec<String> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let conn = lock_mutex(&self.conn);
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM messages WHERE instr(lower(title), ?1) > 0 OR instr(lower(body), ?1) > 0 ORDER BY received_at DESC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                warn!("[db] Failed to prepare search query: {}", e);
+                return Vec::new();
+            }
+        };
+        let result = match stmt.query_map(params![needle], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(e) => {
+                warn!("[db] Search query failed: {}", e);
+                Vec::new()
+            }
+        };
+        result
+    }
+
+    pub fn mark_many_read(&self, ids: &[String]) -> usize {
+        let mut conn = lock_mutex(&self.conn);
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                warn!("[db] Failed to start mark_many_read transaction: {}", e);
+                return 0;
+            }
+        };
+        let changed = {
+            let mut stmt = match tx.prepare("UPDATE messages SET read = 1 WHERE id = ?1 AND read = 0") {
+                Ok(stmt) => stmt,
+                Err(e) => {
+                    warn!("[db] Failed to prepare mark_many_read: {}", e);
+                    return 0;
+                }
+            };
+            let mut count = 0usize;
+            for id in ids {
+                if let Ok(n) = stmt.execute(params![id]) {
+                    count += n;
+                }
+            }
+            count
+        };
+        if let Err(e) = tx.commit() {
+            warn!("[db] Failed to commit mark_many_read: {}", e);
+            return 0;
+        }
+        changed
+    }
+
+    pub fn delete_many(&self, ids: &[String]) -> usize {
+        let mut conn = lock_mutex(&self.conn);
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                warn!("[db] Failed to start delete_many transaction: {}", e);
+                return 0;
+            }
+        };
+        let deleted = {
+            let mut stmt = match tx.prepare("DELETE FROM messages WHERE id = ?1") {
+                Ok(stmt) => stmt,
+                Err(e) => {
+                    warn!("[db] Failed to prepare delete_many: {}", e);
+                    return 0;
+                }
+            };
+            let mut count = 0usize;
+            for id in ids {
+                if let Ok(n) = stmt.execute(params![id]) {
+                    count += n;
+                }
+            }
+            count
+        };
+        if let Err(e) = tx.commit() {
+            warn!("[db] Failed to commit delete_many: {}", e);
+            return 0;
+        }
+        if deleted > 0 {
+            let count = self.message_count.load(Ordering::Relaxed);
+            self.message_count.store(count.saturating_sub(deleted), Ordering::Relaxed);
+        }
+        deleted
+    }
+
     pub fn ui_snapshot(&self) -> UiSnapshot {
         let revision = self.revision();
-        let messages = self.get_all();
+        let conn = lock_mutex(&self.conn);
         let mut icons: HashMap<String, String> = HashMap::new();
         let mut icon_keys: HashMap<String, String> = HashMap::new();
-        let mut ui_messages = Vec::with_capacity(messages.len());
-        for msg in messages {
-            let topic_icon_key = msg.topic_icon.map(|icon| {
+        let mut icons_by_topic: HashMap<String, String> = HashMap::new();
+        let mut icons_by_message: HashMap<String, String> = HashMap::new();
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT topic_id, topic_icon FROM messages WHERE topic_id IS NOT NULL AND topic_icon IS NOT NULL AND topic_icon != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (topic_id, icon) in rows.flatten() {
+                    icons_by_topic.entry(topic_id).or_insert(icon);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, topic_icon FROM messages WHERE topic_id IS NULL AND topic_icon IS NOT NULL AND topic_icon != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (id, icon) in rows.flatten() {
+                    icons_by_message.insert(id, icon);
+                }
+            }
+        }
+
+        let mut ui_messages = Vec::new();
+        let mut stmt = match conn.prepare(
+            "SELECT id, title, substr(body, 1, ?1),
+                    CASE WHEN length(body) > ?1 THEN 0 ELSE 1 END,
+                    level, read, flagged, tags, priority, url, attachment, format,
+                    local_image_path, received_at, topic_id, topic_name,
+                    topic_display_name, topic_description
+             FROM messages ORDER BY received_at DESC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                warn!("[db] Failed to prepare ui snapshot: {}", e);
+                return UiSnapshot { messages: Vec::new(), icons, revision };
+            }
+        };
+        let rows = match stmt.query_map(params![BODY_PREVIEW_CHARS as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, String>(4)?,
+                row.get::<_, i32>(5)? != 0,
+                row.get::<_, i32>(6)? != 0,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<i32>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+            ))
+        }) {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!("[db] Failed to query ui snapshot: {}", e);
+                return UiSnapshot { messages: Vec::new(), icons, revision };
+            }
+        };
+        ui_messages.reserve(rows.size_hint().0);
+        for row in rows.flatten() {
+            let (id, title, body, body_loaded, level, read, flagged, tags, priority, url,
+                 attachment, format, local_image_path, received_at, topic_id, topic_name,
+                 topic_display_name, topic_description) = row;
+            let icon = topic_id
+                .as_ref()
+                .and_then(|key| icons_by_topic.get(key))
+                .or_else(|| icons_by_message.get(&id))
+                .cloned();
+            let topic_icon_key = icon.map(|icon| {
                 if let Some(key) = icon_keys.get(&icon) {
                     return key.clone();
                 }
@@ -187,23 +377,24 @@ impl MessageStore {
                 key
             });
             ui_messages.push(UiMessage {
-                id: msg.id,
-                title: msg.title,
-                body: msg.body,
-                level: msg.level,
-                read: msg.read,
-                flagged: msg.flagged,
-                tags: msg.tags,
-                priority: msg.priority,
-                url: msg.url,
-                attachment: msg.attachment,
-                format: msg.format,
-                local_image_path: msg.local_image_path,
-                received_at: msg.received_at,
-                topic_id: msg.topic_id,
-                topic_name: msg.topic_name,
-                topic_display_name: msg.topic_display_name,
-                topic_description: msg.topic_description,
+                id,
+                title,
+                body,
+                body_loaded,
+                level,
+                read,
+                flagged,
+                tags,
+                priority,
+                url,
+                attachment,
+                format,
+                local_image_path,
+                received_at,
+                topic_id,
+                topic_name,
+                topic_display_name,
+                topic_description,
                 topic_icon_key,
             });
         }
