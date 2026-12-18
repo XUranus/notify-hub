@@ -14,11 +14,13 @@
         "title": "NotifyHub Desktop",
         "width": 450,
         "height": 900,
-        "resizable": false,
+        "resizable": true,
         "visible": false,
         "decorations": false,
         "transparent": false,
-        "center": false
+        "center": false,
+        "minWidth": 450,
+        "maxWidth": 900
       }
     ],
     "security": {

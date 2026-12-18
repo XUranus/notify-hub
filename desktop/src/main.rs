@@ -1007,6 +1007,8 @@ impl Drop for LockGuard {
 // ── Main ──
 
 const SIDEBAR_WIDTH: u32 = 450;
+const SIDEBAR_MIN_WIDTH: u32 = SIDEBAR_WIDTH;
+const SIDEBAR_MAX_WIDTH: u32 = SIDEBAR_WIDTH * 2;
 
 #[cfg(target_os = "linux")]
 fn prefer_x11_for_window_positioning() {
@@ -1040,16 +1042,22 @@ fn dock_window_to_right(win: &tauri::WebviewWindow, animate: bool) {
     };
 
     let work_area = monitor.work_area();
-    let width = SIDEBAR_WIDTH;
+    let scale_factor = win.scale_factor().unwrap_or(1.0);
+    let current_width = win
+        .inner_size()
+        .map(|size| size.width as f64 / scale_factor)
+        .unwrap_or(SIDEBAR_WIDTH as f64);
+    let width = current_width.clamp(SIDEBAR_MIN_WIDTH as f64, SIDEBAR_MAX_WIDTH as f64);
+    let physical_width = (width * scale_factor).round() as u32;
     let height = work_area.size.height;
     let pos_y = work_area.position.y;
-    let target_x = work_area.position.x + work_area.size.width as i32 - width as i32;
+    let target_x = work_area.position.x + work_area.size.width as i32 - physical_width as i32;
 
-    if let Err(e) = win.set_size(tauri::PhysicalSize::new(width, height)) {
+    if let Err(e) = win.set_size(tauri::PhysicalSize::new(physical_width, height)) {
         log::warn!("[window] Failed to set sidebar size: {}", e);
     }
-    if let Err(e) = win.set_resizable(false) {
-        log::warn!("[window] Failed to disable resize: {}", e);
+    if let Err(e) = win.set_resizable(true) {
+        log::warn!("[window] Failed to enable resize: {}", e);
     }
     let _ = win.set_decorations(false);
     let _ = win.set_always_on_top(true);
