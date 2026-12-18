@@ -12,7 +12,6 @@ import { Toast } from './components/Toast'
 
 export default function App() {
   const app = useApp()
-  const unreadCount = app.allMessages.filter((m: any) => !m.read).length
 
   return (
     <>
@@ -31,7 +30,7 @@ export default function App() {
           app.setShowSearch(newVal)
           if (!newVal) app.setSearchQuery('')
         }}
-        unreadCount={unreadCount}
+        unreadCount={app.unreadCount}
         hasMessages={app.allMessages.length > 0}
         onMarkAllRead={() => app.markAllRead(app.topicDetailKey || undefined)}
         onClearAll={() => app.showDeleteConfirm(app.T.clearConfirm, () => app.clearAll())}

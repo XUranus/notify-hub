@@ -68,6 +68,12 @@ export interface Message {
   clientUuid: string | null
 }
 
+export interface MessageSnapshot {
+  messages: any[]
+  icons: Record<string, string>
+  revision: number
+}
+
 export interface Client {
   uuid: string
   name: string
@@ -89,7 +95,7 @@ export const api = {
   reconnect: () => invoke('reconnect'),
   logout: () => invoke('logout'),
 
-  getMessages: () => invoke<Message[]>('get_messages'),
+  getMessages: () => invoke<MessageSnapshot>('get_messages'),
   markAsRead: (id: string) => invoke('mark_as_read', { id }),
   toggleFlag: (id: string) => invoke('toggle_flag', { id }),
   deleteMessageUndo: (id: string) => invoke('delete_message_undo', { id }),

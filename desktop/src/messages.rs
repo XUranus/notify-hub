@@ -1,8 +1,9 @@
 use log::{debug, error, info, warn};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const MAX_MESSAGES: usize = 15000;
@@ -49,6 +50,35 @@ pub struct LocalMessage {
     pub topic_icon: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct UiMessage {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub level: String,
+    pub read: bool,
+    pub flagged: bool,
+    pub tags: Option<String>,
+    pub priority: Option<i32>,
+    pub url: Option<String>,
+    pub attachment: Option<String>,
+    pub format: Option<String>,
+    pub local_image_path: Option<String>,
+    pub received_at: String,
+    pub topic_id: Option<String>,
+    pub topic_name: Option<String>,
+    pub topic_display_name: Option<String>,
+    pub topic_description: Option<String>,
+    pub topic_icon_key: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct UiSnapshot {
+    pub messages: Vec<UiMessage>,
+    pub icons: HashMap<String, String>,
+    pub revision: u64,
+}
+
 fn db_path() -> PathBuf {
     let dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -59,7 +89,7 @@ fn db_path() -> PathBuf {
 
 fn init_db(conn: &Connection) {
     debug!("[db] Initializing database schema");
-    if let Err(e) = conn.execute_batch("PRAGMA journal_mode=WAL;") {
+    if let Err(e) = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") {
         warn!("[db] Failed to enable WAL mode: {}", e);
     }
     conn.execute_batch(
@@ -114,6 +144,8 @@ fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<LocalMessage> {
 pub struct MessageStore {
     conn: Mutex<Connection>,
     pub has_new: AtomicBool,
+    inserted_revision: AtomicU64,
+    message_count: AtomicUsize,
 }
 
 impl MessageStore {
@@ -122,33 +154,72 @@ impl MessageStore {
         info!("[db] Opening database: {:?}", path);
         let conn = Connection::open(&path).expect("failed to open messages.db");
         init_db(&conn);
+        let count = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
         Self {
             conn: Mutex::new(conn),
             has_new: AtomicBool::new(false),
+            inserted_revision: AtomicU64::new(0),
+            message_count: AtomicUsize::new(count),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inserted_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        let revision = self.revision();
+        let messages = self.get_all();
+        let mut icons: HashMap<String, String> = HashMap::new();
+        let mut icon_keys: HashMap<String, String> = HashMap::new();
+        let mut ui_messages = Vec::with_capacity(messages.len());
+        for msg in messages {
+            let topic_icon_key = msg.topic_icon.map(|icon| {
+                if let Some(key) = icon_keys.get(&icon) {
+                    return key.clone();
+                }
+                let key = format!("i{}", icons.len());
+                icon_keys.insert(icon.clone(), key.clone());
+                icons.insert(key.clone(), icon);
+                key
+            });
+            ui_messages.push(UiMessage {
+                id: msg.id,
+                title: msg.title,
+                body: msg.body,
+                level: msg.level,
+                read: msg.read,
+                flagged: msg.flagged,
+                tags: msg.tags,
+                priority: msg.priority,
+                url: msg.url,
+                attachment: msg.attachment,
+                format: msg.format,
+                local_image_path: msg.local_image_path,
+                received_at: msg.received_at,
+                topic_id: msg.topic_id,
+                topic_name: msg.topic_name,
+                topic_display_name: msg.topic_display_name,
+                topic_description: msg.topic_description,
+                topic_icon_key,
+            });
+        }
+        UiSnapshot {
+            messages: ui_messages,
+            icons,
+            revision,
         }
     }
 
     /// Adds a message. Returns true if inserted (new), false if duplicate (already exists).
     pub fn add(&self, msg: LocalMessage) -> bool {
         let conn = lock_mutex(&self.conn);
-        // Check for duplicate
-        let exists: bool = match conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE id = ?1",
-            params![msg.id],
-            |row| row.get::<_, i64>(0),
-        ) {
-            Ok(count) => count > 0,
-            Err(e) => {
-                warn!("[db] Duplicate check query failed for id={}: {}", msg.id, e);
-                false
-            }
-        };
-        if exists {
-            return false;
-        }
         debug!("[db] Adding message: id={}", msg.id);
-        if let Err(e) = conn.execute(
-            "INSERT OR REPLACE INTO messages (
+        let inserted = match conn.execute(
+            "INSERT OR IGNORE INTO messages (
                 id, title, body, level, received_at, read, flagged,
                 tags, priority, url, attachment, format,
                 local_image_path, topic_id, topic_name, topic_display_name, topic_description, topic_icon
@@ -174,22 +245,31 @@ impl MessageStore {
                 msg.topic_icon,
             ],
         ) {
-            error!("[db] Failed to insert message: id={}: {}", msg.id, e);
+            Ok(changed) => changed > 0,
+            Err(e) => {
+                error!("[db] Failed to insert message: id={}: {}", msg.id, e);
+                return false;
+            }
+        };
+        if !inserted {
             return false;
-        } else {
-            debug!("[db] Message stored: id={}", msg.id);
         }
-        // Enforce max messages: delete oldest beyond the limit
-        if let Err(e) = conn.execute(
-            "DELETE FROM messages WHERE id IN (
-                SELECT id FROM messages ORDER BY received_at DESC LIMIT -1 OFFSET ?1
-            )",
-            params![MAX_MESSAGES as i64],
-        ) {
-            warn!("[db] Failed to enforce max messages: {}", e);
+        debug!("[db] Message stored: id={}", msg.id);
+        let count = self.message_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if count > MAX_MESSAGES {
+            if let Err(e) = conn.execute(
+                "DELETE FROM messages WHERE id IN (
+                    SELECT id FROM messages ORDER BY received_at DESC LIMIT -1 OFFSET ?1
+                )",
+                params![MAX_MESSAGES as i64],
+            ) {
+                warn!("[db] Failed to enforce max messages: {}", e);
+            }
+            self.message_count.store(MAX_MESSAGES, Ordering::Relaxed);
         }
         drop(conn);
         self.has_new.store(true, Ordering::Relaxed);
+        self.inserted_revision.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -250,8 +330,13 @@ impl MessageStore {
             }
         };
         if msg.is_some() {
-            if let Err(e) = conn.execute("DELETE FROM messages WHERE id = ?1", params![id]) {
-                warn!("[db] Failed to delete message: id={}: {}", id, e);
+            match conn.execute("DELETE FROM messages WHERE id = ?1", params![id]) {
+                Ok(changed) if changed > 0 => {
+                    let count = self.message_count.load(Ordering::Relaxed);
+                    self.message_count.store(count.saturating_sub(changed), Ordering::Relaxed);
+                }
+                Ok(_) => {}
+                Err(e) => warn!("[db] Failed to delete message: id={}: {}", id, e),
             }
         }
         msg
@@ -332,21 +417,32 @@ impl MessageStore {
         ) {
             warn!("[db] Failed to enforce max messages: {}", e);
         }
+        let count = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        self.message_count.store(count, Ordering::Relaxed);
     }
 
     pub fn delete(&self, id: &str) {
         debug!("[db] Delete message: id={}", id);
         let conn = lock_mutex(&self.conn);
-        if let Err(e) = conn.execute("DELETE FROM messages WHERE id = ?1", params![id]) {
-            warn!("[db] Failed to delete message: id={}: {}", id, e);
+        match conn.execute("DELETE FROM messages WHERE id = ?1", params![id]) {
+            Ok(changed) if changed > 0 => {
+                let count = self.message_count.load(Ordering::Relaxed);
+                self.message_count.store(count.saturating_sub(changed), Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(e) => warn!("[db] Failed to delete message: id={}: {}", id, e),
         }
     }
 
     pub fn clear(&self) {
         info!("[db] Clear all messages");
         let conn = lock_mutex(&self.conn);
-        if let Err(e) = conn.execute("DELETE FROM messages", []) {
-            error!("[db] Failed to clear all messages: {}", e);
+        match conn.execute("DELETE FROM messages", []) {
+            Ok(_) => self.message_count.store(0, Ordering::Relaxed),
+            Err(e) => error!("[db] Failed to clear all messages: {}", e),
         }
     }
 
@@ -406,6 +502,11 @@ impl MessageStore {
         if let Err(e) = conn.execute("COMMIT", []) {
             error!("[db] Failed to commit restore transaction: {}", e);
         }
+        let count = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        self.message_count.store(count, Ordering::Relaxed);
     }
 
     pub fn unread_count(&self) -> usize {

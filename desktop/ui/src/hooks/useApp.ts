@@ -1,11 +1,10 @@
-import { useState, useCallback, useEffect, useRef, startTransition } from 'react'
+import { useState, useCallback, useEffect, useRef, useMemo, startTransition } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { detectLang, getTranslations, type Locale, type Translations } from '../lib/i18n'
 import {
   TOAST_TIMEOUT_MS,
   UNDO_TIMEOUT_MS,
   STATUS_CHECK_INTERVAL_MS,
-  NEW_MESSAGE_CHECK_INTERVAL_MS,
   REFRESH_INTERVAL_MS,
 } from '../lib/constants'
 
@@ -24,6 +23,17 @@ export interface Message {
 export interface TopicGroup {
   key: string; topicId: string | null; topicName: string | null
   topicDisplayName: string | null; topicDescription: string | null; topicIcon: string | null; messages: Message[]
+}
+
+interface MessageAddedEvent {
+  message: Message
+  revision: number
+}
+
+interface MessageSnapshot {
+  messages: any[]
+  icons: Record<string, string>
+  revision: number
 }
 
 // ── Constants ──
@@ -159,8 +169,14 @@ export function useApp() {
   // ── Messages State ──
   const [allMessages, setAllMessages] = useState<Message[]>([])
   const allMessagesRef = useRef<Message[]>([])
+  const syncRevisionRef = useRef(0)
   // Keep ref in sync
   useEffect(() => { allMessagesRef.current = allMessages }, [allMessages])
+  const unreadCount = useMemo(
+    () => allMessages.reduce((count, m) => count + (m.read ? 0 : 1), 0),
+    [allMessages],
+  )
+  useEffect(() => { invoke('update_tray_unread', { count: unreadCount }) }, [unreadCount])
   const [currentFilter, setCurrentFilter] = useState('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [showSearch, setShowSearch] = useState(false)
@@ -251,23 +267,41 @@ export function useApp() {
   const newMsgTimer = useRef<number | null>(null)
 
   // ── Message Actions ──
+  const markNewMessages = useCallback((ids: Set<string>) => {
+    if (ids.size === 0) return
+    setNewMsgIds(ids)
+    if (newMsgTimer.current) clearTimeout(newMsgTimer.current)
+    newMsgTimer.current = window.setTimeout(() => setNewMsgIds(new Set()), 500)
+  }, [])
+
   const refreshMessages = useCallback(async () => {
     try {
       const oldIds = new Set(allMessagesRef.current.map((m: Message) => m.id))
-      const msgs = await invoke('get_messages')
-      setAllMessages(msgs || [])
-      // Update tray unread count
-      const unread = (msgs || []).filter((m: Message) => !m.read).length
-      invoke('update_tray_unread', { count: unread })
+      const snapshot = await invoke('get_messages') as MessageSnapshot
+      const icons = snapshot?.icons || {}
+      const msgs: Message[] = (snapshot?.messages || []).map((m: any) => ({
+        ...m,
+        topic_icon: m.topic_icon_key ? (icons[m.topic_icon_key] ?? null) : null,
+      }))
+      allMessagesRef.current = msgs
+      syncRevisionRef.current = snapshot?.revision ?? 0
+      setAllMessages(msgs)
       const fresh = new Set<string>()
-      for (const m of (msgs || [])) { if (!oldIds.has(m.id)) fresh.add(m.id) }
-      if (fresh.size > 0) {
-        setNewMsgIds(fresh)
-        if (newMsgTimer.current) clearTimeout(newMsgTimer.current)
-        newMsgTimer.current = window.setTimeout(() => setNewMsgIds(new Set()), 500)
-      }
+      for (const m of msgs) { if (!oldIds.has(m.id)) fresh.add(m.id) }
+      markNewMessages(fresh)
     } catch {}
-  }, [])
+  }, [markNewMessages])
+
+  const appendMessage = useCallback((msg: Message, revision?: number) => {
+    if (typeof revision === 'number' && revision > syncRevisionRef.current) {
+      syncRevisionRef.current = revision
+    }
+    if (allMessagesRef.current.some((m: Message) => m.id === msg.id)) return
+    const next = [msg, ...allMessagesRef.current]
+    allMessagesRef.current = next
+    setAllMessages(next)
+    markNewMessages(new Set([msg.id]))
+  }, [invoke, markNewMessages])
 
   const markAsRead = useCallback(async (id: string) => {
     await invoke('mark_as_read', { id })
@@ -359,12 +393,17 @@ export function useApp() {
   useEffect(() => {
     if (currentView !== 'dashboard') return
     let wasConnected = false; let dialogShown = false
+    let lastTrayKey = ''
     const timer = setInterval(async () => {
       try {
         const state = await invoke('get_poll_state')
         if (state.error) {
-          setConnStatus({ text: state.error, connected: false })
-          invoke('update_tray_status', { connected: false, mode: state.mode, error: state.error })
+          setConnStatus(prev => prev.text === state.error && !prev.connected ? prev : { text: state.error, connected: false })
+          const trayKey = `0|${state.mode || ''}|${state.error}`
+          if (trayKey !== lastTrayKey) {
+            lastTrayKey = trayKey
+            invoke('update_tray_status', { connected: false, mode: state.mode, error: state.error })
+          }
           if (wasConnected && !dialogShown) { setOfflineOpen(true); dialogShown = true }
         } else {
           wasConnected = true; dialogShown = false
@@ -372,8 +411,12 @@ export function useApp() {
           setOfflineMode(false)
           const mode = state.mode || 'sse'
           const label = mode === 'sse' ? 'SSE' : mode === 'ws' ? 'WebSocket' : 'Poll'
-          setConnStatus({ text: label, connected: true })
-          invoke('update_tray_status', { connected: true, mode, error: null })
+          setConnStatus(prev => prev.text === label && prev.connected ? prev : { text: label, connected: true })
+          const trayKey = `1|${mode}`
+          if (trayKey !== lastTrayKey) {
+            lastTrayKey = trayKey
+            invoke('update_tray_status', { connected: true, mode, error: null })
+          }
         }
       } catch {}
     }, STATUS_CHECK_INTERVAL_MS)
@@ -392,19 +435,27 @@ export function useApp() {
       setCurrentView('connect')
     }
     init()
+    let disposed = false
     let unlisten: (() => void) | null = null
-    listen('messages-updated', () => { refreshMessages() }).then(fn => { unlisten = fn })
-    // Poll for new messages via drain_has_new flag (set by Rust when messages arrive)
-    const checkNewTimer = setInterval(async () => {
+    listen<MessageAddedEvent>('message-added', event => {
+      appendMessage(event.payload.message, event.payload.revision)
+    }).then(fn => {
+      if (disposed) fn()
+      else unlisten = fn
+    })
+    const refreshTimer = setInterval(async () => {
+      if (currentViewRef.current !== 'dashboard') return
       try {
-        const hasNew = await invoke('drain_has_new')
-        if (hasNew) refreshMessages()
+        const revision = await invoke('get_messages_revision')
+        if (revision !== syncRevisionRef.current) await refreshMessages()
       } catch {}
-    }, NEW_MESSAGE_CHECK_INTERVAL_MS)
-    // Also refresh periodically to sync read/flag state
-    const refreshTimer = setInterval(() => { if (currentViewRef.current === 'dashboard') refreshMessages() }, REFRESH_INTERVAL_MS)
-    return () => { if (unlisten) unlisten(); clearInterval(checkNewTimer); clearInterval(refreshTimer) }
-  }, [])
+    }, REFRESH_INTERVAL_MS)
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+      clearInterval(refreshTimer)
+    }
+  }, [appendMessage, refreshMessages])
 
   // ── Keyboard shortcuts ──
   useEffect(() => {
@@ -441,7 +492,7 @@ export function useApp() {
     // View
     currentView, setCurrentView, viewMode, setViewMode, toggleViewMode, offlineMode,
     // Messages
-    allMessages, currentFilter, searchQuery, showSearch, selectedIds, selectMode, lastDeleted, newMsgIds,
+    allMessages, unreadCount, currentFilter, searchQuery, showSearch, selectedIds, selectMode, lastDeleted, newMsgIds,
     detailMsg, topicDetailKey,
     setCurrentFilter, setSearchQuery, setShowSearch, setSelectedIds, setSelectMode, setDetailMsg, setTopicDetailKey,
     // Actions

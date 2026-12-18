@@ -6,10 +6,18 @@ import { renderMarkdown, renderJsonSyntax, sanitizeHtml } from '../lib/render'
 interface Props { app: any }
 
 // ── Shared image data URL cache ──
+const IMAGE_DATA_CACHE_LIMIT = 64
 const imageDataCache = new Map<string, Promise<string>>()
 function fetchImageDataUrlCached(url: string): Promise<string> {
   if (!imageDataCache.has(url)) {
-    imageDataCache.set(url, api.fetchImageDataUrl(url))
+    if (imageDataCache.size >= IMAGE_DATA_CACHE_LIMIT) {
+      imageDataCache.delete(imageDataCache.keys().next().value!)
+    }
+    const request = api.fetchImageDataUrl(url).catch(err => {
+      imageDataCache.delete(url)
+      throw err
+    })
+    imageDataCache.set(url, request)
   }
   return imageDataCache.get(url)!
 }
@@ -659,9 +667,6 @@ export function Dashboard({ app }: Props) {
     app.toggleViewMode()
     app.setTopicDetailKey(null)
   }, [app.toggleViewMode, app.setTopicDetailKey])
-
-  // ── Filtered count for badge ──
-  const unreadCount = app.allMessages.filter((m: Message) => !m.read).length
 
   // ── Detail body memo (for renderDetail) ──
   const detailBody = useMemo(() => {

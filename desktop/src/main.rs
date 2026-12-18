@@ -12,15 +12,33 @@ mod ws;
 
 use config::AppConfig;
 use log::{info, error, debug};
-use messages::{LocalMessage, MessageStore};
+use messages::{LocalMessage, MessageStore, UiSnapshot};
 use poll::{PollState, lock_mutex};
 use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{TrayIconBuilder, MouseButton, MouseButtonState, TrayIconEvent},
-    Manager,
+    Emitter, Manager,
 };
 use tauri_plugin_autostart::{AutoLaunchManager, MacosLauncher};
+
+static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+#[derive(serde::Serialize, Clone)]
+struct MessageAddedEvent {
+    message: LocalMessage,
+    revision: u64,
+}
+
+pub fn emit_message_added(msg: &LocalMessage, revision: u64) {
+    if let Some(app) = APP_HANDLE.get() {
+        if let Err(e) = app.emit("message-added", MessageAddedEvent { message: msg.clone(), revision }) {
+            log::warn!("[event] Failed to emit message-added: {}", e);
+        }
+    }
+}
+
+struct DndState(std::sync::atomic::AtomicI64);
 
 // ── Commands ──
 
@@ -193,8 +211,13 @@ fn set_autostart(enabled: bool, auto_launch: tauri::State<'_, AutoLaunchManager>
 }
 
 #[tauri::command]
-fn get_messages(store: tauri::State<'_, Arc<MessageStore>>) -> Vec<LocalMessage> {
-    store.get_all()
+fn get_messages(store: tauri::State<'_, Arc<MessageStore>>) -> UiSnapshot {
+    store.ui_snapshot()
+}
+
+#[tauri::command]
+fn get_messages_revision(store: tauri::State<'_, Arc<MessageStore>>) -> u64 {
+    store.revision()
 }
 
 #[tauri::command]
@@ -367,6 +390,8 @@ struct TrayMenuItems {
     unread: MenuItem<tauri::Wry>,
     toggle: MenuItem<tauri::Wry>,
     translations: crate::i18n::TrayTranslations,
+    last_status: std::sync::Mutex<String>,
+    last_unread: std::sync::Mutex<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -682,6 +707,12 @@ fn update_tray_status(tray_items: tauri::State<'_, TrayMenuItems>, connected: bo
     } else {
         tray_items.translations.connecting.clone()
     };
+    let mut last = tray_items.last_status.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == text {
+        return;
+    }
+    *last = text.clone();
+    drop(last);
     let _ = tray_items.status.set_text(&text);
 }
 
@@ -692,6 +723,12 @@ fn update_tray_unread(tray_items: tauri::State<'_, TrayMenuItems>, count: usize)
     } else {
         format!("Unread: {}", count)
     };
+    let mut last = tray_items.last_unread.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == text {
+        return;
+    }
+    *last = text.clone();
+    drop(last);
     let _ = tray_items.unread.set_text(&text);
 }
 
@@ -733,15 +770,17 @@ fn get_log_file_path() -> String {
 }
 
 #[tauri::command]
-fn get_dnd() -> i64 {
-    AppConfig::load().map(|c| c.dnd_until).unwrap_or(0)
+fn get_dnd(state: tauri::State<'_, DndState>) -> i64 {
+    state.0.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[tauri::command]
-fn set_dnd(until: i64) -> Result<(), String> {
+fn set_dnd(until: i64, state: tauri::State<'_, DndState>) -> Result<(), String> {
     let mut cfg = AppConfig::load().unwrap_or_else(|| AppConfig::default_with_uuid());
     cfg.dnd_until = until;
-    cfg.save()
+    cfg.save()?;
+    state.0.store(until, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 // ── Types ──
@@ -772,7 +811,11 @@ struct AppInfo {
 
 /// Create a new tokio runtime for background threads
 pub fn create_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Runtime::new().expect("failed to create tokio runtime")
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("failed to create tokio runtime")
 }
 
 pub fn detect_desktop_env() -> String {
@@ -1062,6 +1105,13 @@ fn main() {
         }
     };
 
+    let tauri_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("failed to create tauri runtime");
+    tauri::async_runtime::set(tauri_runtime.handle().clone());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -1093,6 +1143,9 @@ fn main() {
                     default
                 }
             };
+
+            let _ = APP_HANDLE.set(app.handle().clone());
+            app.manage(DndState(std::sync::atomic::AtomicI64::new(cfg.dnd_until)));
 
             info!("App starting: client={}, server={}, mode={}", cfg.client.name, cfg.server.url, cfg.connection_mode);
             debug!("Config: autostart={}, auto_download_images={}", cfg.autostart, cfg.auto_download_images);
@@ -1141,7 +1194,7 @@ fn main() {
                 let name = cfg.client.name.clone();
 
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::create_runtime();
                     rt.block_on(async {
                         let os = std::env::consts::OS;
                         let arch = std::env::consts::ARCH;
@@ -1168,7 +1221,7 @@ fn main() {
                 let debounce_clone = debounce.clone();
 
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::create_runtime();
                     rt.block_on(async {
                         match api::ApiClient::login(&url, &username, &password).await {
                             Ok(jwt) => {
@@ -1223,7 +1276,16 @@ fn main() {
                 .map(|i| i.clone())
                 .expect("app icon not found");
 
-            app.manage(TrayMenuItems { status: status_item, unread: unread_item, toggle: toggle_item, translations: tray_i18n });
+            let initial_status = tray_i18n.connecting.clone();
+            let initial_unread = tray_i18n.no_unread.clone();
+            app.manage(TrayMenuItems {
+                status: status_item,
+                unread: unread_item,
+                toggle: toggle_item,
+                translations: tray_i18n,
+                last_status: std::sync::Mutex::new(initial_status),
+                last_unread: std::sync::Mutex::new(initial_unread),
+            });
 
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
@@ -1308,6 +1370,7 @@ fn main() {
             get_connection_mode,
             set_connection_mode,
             get_messages,
+            get_messages_revision,
             mark_as_read,
             toggle_flag,
             delete_message_undo,

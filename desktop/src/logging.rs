@@ -1,5 +1,5 @@
 use chrono::{Local, NaiveDate, Duration};
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,11 +17,21 @@ impl Log for RuntimeLogger {
     }
 
     fn log(&self, record: &Record<'_>) {
-        if self.enabled(record.metadata()) {
-            if let Ok(mut file) = self.file.lock() {
-                let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-                let _ = writeln!(file, "{} [{}] {}", ts, record.level(), record.args());
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if record.level() == Level::Info {
+            let target = record.target();
+            if target.starts_with("dbus") || target.starts_with("zbus") || target.starts_with("notify_rust") {
+                let level = *self.level.lock().unwrap_or_else(|e| e.into_inner());
+                if level == LevelFilter::Info {
+                    return;
+                }
             }
+        }
+        if let Ok(mut file) = self.file.lock() {
+            let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+            let _ = writeln!(file, "{} [{}] {}", ts, record.level(), record.args());
         }
     }
 

@@ -38,3 +38,9 @@ libc = "0.2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

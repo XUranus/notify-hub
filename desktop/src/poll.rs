@@ -345,8 +345,9 @@ pub async fn process_message(
         topic_icon: msg.topic_icon.clone(),
     };
     if msg_store.add(local.clone()) {
-        // Add to debounce queue instead of showing notification immediately
-        debounce.push(vec![local]);
+        let revision = msg_store.revision();
+        debounce.push(vec![local.clone()]);
+        crate::emit_message_added(&local, revision);
     } else {
         log::warn!("[{}] Duplicate message ignored: id={}", source, msg.id);
     }
