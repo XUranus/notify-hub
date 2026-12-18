@@ -16,13 +16,16 @@ use messages::{LocalMessage, MessageStore, UiSnapshot};
 use poll::{PollState, lock_mutex};
 use std::sync::{Arc, Mutex};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{TrayIconBuilder, MouseButton, MouseButtonState, TrayIconEvent},
     Emitter, Manager,
 };
 use tauri_plugin_autostart::{AutoLaunchManager, MacosLauncher};
 
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+static WINDOW_GEOMETRY_TX: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+static SUPPRESS_WINDOW_SETTLE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WINDOW_DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(serde::Serialize, Clone)]
 struct MessageAddedEvent {
@@ -413,6 +416,9 @@ struct TrayMenuItems {
     reconnect: MenuItem<tauri::Wry>,
     separator2: PredefinedMenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
+    _monitor_submenu: Submenu<tauri::Wry>,
+    _monitor_items: Vec<MenuItem<tauri::Wry>>,
+    monitor_keys: Vec<String>,
     translations: crate::i18n::TrayTranslations,
     last_status: std::sync::Mutex<String>,
     last_unread: std::sync::Mutex<String>,
@@ -701,6 +707,24 @@ async fn reconnect(
 #[tauri::command]
 fn window_minimize(window: tauri::Window) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_start_dragging(window: tauri::Window) -> Result<(), String> {
+    WINDOW_DRAG_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let start_pos = window.outer_position().ok();
+    let watcher = window.clone();
+    std::thread::spawn(move || {
+        // A plain titlebar click never moves the window; clear the drag flag
+        // so a later edge resize is not mistaken for a drag gesture.
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        if let Some(start_pos) = start_pos {
+            if watcher.outer_position().ok() == Some(start_pos) {
+                WINDOW_DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    window.start_dragging().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1006,9 +1030,11 @@ impl Drop for LockGuard {
 
 // ── Main ──
 
-const SIDEBAR_WIDTH: u32 = 450;
-const SIDEBAR_MIN_WIDTH: u32 = SIDEBAR_WIDTH;
-const SIDEBAR_MAX_WIDTH: u32 = SIDEBAR_WIDTH * 2;
+const SIDEBAR_WIDTH: f64 = 450.0;
+const SIDEBAR_MIN_WIDTH: f64 = SIDEBAR_WIDTH;
+const SIDEBAR_MAX_WIDTH: f64 = SIDEBAR_WIDTH * 2.0;
+const FREE_SNAP_THRESHOLD: f64 = 64.0;
+const WINDOW_SETTLE_DEBOUNCE_MS: u64 = 350;
 
 #[cfg(target_os = "linux")]
 fn prefer_x11_for_window_positioning() {
@@ -1026,35 +1052,146 @@ fn prefer_x11_for_window_positioning() {
 #[cfg(not(target_os = "linux"))]
 fn prefer_x11_for_window_positioning() {}
 
-fn dock_window_to_right(win: &tauri::WebviewWindow, animate: bool) {
+fn now_epoch_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn suppress_window_settle(duration: std::time::Duration) {
+    let until = now_epoch_ms_u64().saturating_add(duration.as_millis() as u64);
+    SUPPRESS_WINDOW_SETTLE_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn notify_window_geometry_changed() {
+    if let Some(tx) = WINDOW_GEOMETRY_TX.get() {
+        let _ = tx.send(());
+    }
+}
+
+fn monitor_id(monitor: &tauri::window::Monitor) -> String {
+    if let Some(name) = monitor.name() {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let pos = monitor.position();
+    let size = monitor.size();
+    format!("{}x{}+{}+{}", size.width, size.height, pos.x, pos.y)
+}
+
+fn monitor_label(index: usize, monitor: &tauri::window::Monitor) -> String {
+    let name = monitor
+        .name()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("#{}", index + 1));
+    let size = monitor.size();
+    format!("{} ({}×{})", name, size.width, size.height)
+}
+
+fn find_monitor(win: &tauri::WebviewWindow, saved: &str) -> Option<tauri::window::Monitor> {
+    let monitors = win.available_monitors().unwrap_or_default();
+    if !saved.is_empty() {
+        if let Some(m) = monitors.iter().find(|m| monitor_id(m) == saved) {
+            return Some(m.clone());
+        }
+    }
+    win.primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| monitors.into_iter().next())
+}
+
+fn monitor_for_window(win: &tauri::WebviewWindow) -> Option<tauri::window::Monitor> {
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        let cx = pos.x as f64 + size.width as f64 / 2.0;
+        let cy = pos.y as f64 + size.height as f64 / 2.0;
+        if let Ok(Some(monitor)) = win.monitor_from_point(cx, cy) {
+            return Some(monitor);
+        }
+    }
+    win.current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())
+}
+
+fn apply_window_placement(
+    win: &tauri::WebviewWindow,
+    placement: &config::WindowPlacement,
+    animate: bool,
+) -> Option<String> {
+    let monitor = find_monitor(win, &placement.monitor)?;
+    let resolved_monitor = monitor_id(&monitor);
+    let scale = monitor.scale_factor().max(0.1);
+    let work = monitor.work_area();
+    let work_width_px = work.size.width.max(1);
+    let work_height_px = work.size.height.max(1);
+    let work_width = work_width_px as f64 / scale;
+    let work_height = work_height_px as f64 / scale;
+    let width = placement
+        .width
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+        .min(work_width.max(1.0));
+    let physical_width = (width * scale)
+        .round()
+        .clamp(1.0, work_width_px as f64) as u32;
+    let edge = match placement.edge.as_str() {
+        "left" => "left",
+        "right" => "right",
+        _ => "free",
+    };
+    let (target_x, target_y, physical_height) = match edge {
+        "left" => (work.position.x, work.position.y, work_height_px),
+        "right" => (
+            work.position.x + work.size.width as i32 - physical_width as i32,
+            work.position.y,
+            work_height_px,
+        ),
+        _ => {
+            let height = if placement.height > 0.0 {
+                placement.height
+            } else {
+                work_height
+            };
+            let height = height.clamp(100.0, work_height.max(100.0));
+            let physical_height = (height * scale)
+                .round()
+                .clamp(1.0, work_height_px as f64) as u32;
+            let max_x = (work_width - width).max(0.0);
+            let max_y = (work_height - height).max(0.0);
+            let x = work.position.x
+                + (placement.x.clamp(0.0, max_x) * scale).round() as i32;
+            let y = work.position.y
+                + (placement.y.clamp(0.0, max_y) * scale).round() as i32;
+            (x, y, physical_height)
+        }
+    };
+
+    log::debug!(
+        "[window] apply: edge={} width={:.0} target=({}, {}) physical={}x{} scale={:.2}",
+        edge,
+        width,
+        target_x,
+        target_y,
+        physical_width,
+        physical_height,
+        scale
+    );
     // Some window managers ignore size/position changes while the window is hidden.
+    suppress_window_settle(std::time::Duration::from_millis(if animate {
+        800
+    } else {
+        600
+    }));
     let _ = win.show();
 
-    let monitor = match win.current_monitor() {
-        Ok(Some(monitor)) => Some(monitor),
-        _ => win.primary_monitor().ok().flatten(),
-    };
-
-    let Some(monitor) = monitor else {
-        let _ = win.show();
-        let _ = win.set_focus();
-        return;
-    };
-
-    let work_area = monitor.work_area();
-    let scale_factor = win.scale_factor().unwrap_or(1.0);
-    let current_width = win
-        .inner_size()
-        .map(|size| size.width as f64 / scale_factor)
-        .unwrap_or(SIDEBAR_WIDTH as f64);
-    let width = current_width.clamp(SIDEBAR_MIN_WIDTH as f64, SIDEBAR_MAX_WIDTH as f64);
-    let physical_width = (width * scale_factor).round() as u32;
-    let height = work_area.size.height;
-    let pos_y = work_area.position.y;
-    let target_x = work_area.position.x + work_area.size.width as i32 - physical_width as i32;
-
-    if let Err(e) = win.set_size(tauri::PhysicalSize::new(physical_width, height)) {
-        log::warn!("[window] Failed to set sidebar size: {}", e);
+    if let Err(e) = win.set_size(tauri::PhysicalSize::new(physical_width, physical_height)) {
+        log::warn!("[window] Failed to set window size: {}", e);
     }
     if let Err(e) = win.set_resizable(true) {
         log::warn!("[window] Failed to enable resize: {}", e);
@@ -1064,30 +1201,190 @@ fn dock_window_to_right(win: &tauri::WebviewWindow, animate: bool) {
     let _ = win.set_shadow(false);
     let _ = win.set_skip_taskbar(true);
 
-    if !animate {
-        if let Err(e) = win.set_position(tauri::PhysicalPosition::new(target_x, pos_y)) {
-            log::warn!("[window] Failed to set sidebar position: {}", e);
-        }
+    if animate && edge == "right" {
+        let start_x = work.position.x + work.size.width as i32;
+        let _ = win.set_position(tauri::PhysicalPosition::new(start_x, target_y));
         let _ = win.set_focus();
+
+        let win_clone = win.clone();
+        std::thread::spawn(move || {
+            let steps: i32 = 15;
+            let delay = std::time::Duration::from_millis(16);
+            for i in 0..=steps {
+                let progress = i as f64 / steps as f64;
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                let x = start_x + ((target_x - start_x) as f64 * eased) as i32;
+                let _ = win_clone.set_position(tauri::PhysicalPosition::new(x, target_y));
+                std::thread::sleep(delay);
+            }
+        });
+    } else {
+        if let Err(e) =
+            win.set_position(tauri::PhysicalPosition::new(target_x, target_y))
+        {
+            log::warn!("[window] Failed to set window position: {}", e);
+        }
+        // Some X11 window managers re-anchor a just-resized/tiled window; apply
+        // the final position again after the resize settles.
+        let win_clone = win.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = win_clone.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+        });
+        let _ = win.set_focus();
+    }
+
+    Some(resolved_monitor)
+}
+
+fn capture_window_placement(
+    win: &tauri::WebviewWindow,
+    old_edge: &str,
+    forced_width: Option<f64>,
+) -> Option<config::WindowPlacement> {
+    let monitor = monitor_for_window(win)?;
+    let monitor_key = monitor_id(&monitor);
+    let scale = monitor.scale_factor().max(0.1);
+    let work = monitor.work_area();
+    let pos = win.outer_position().ok()?;
+    let size = win.outer_size().ok()?;
+    let work_width = work.size.width.max(1) as f64 / scale;
+    let work_height = work.size.height.max(1) as f64 / scale;
+    let width = forced_width
+        .unwrap_or(size.width as f64 / scale)
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+        .min(work_width.max(1.0));
+    let height = (size.height as f64 / scale).clamp(100.0, work_height.max(100.0));
+    let left_gap = pos.x - work.position.x;
+    let right_gap =
+        work.position.x + work.size.width as i32 - (pos.x + size.width as i32);
+    let threshold = (FREE_SNAP_THRESHOLD * scale).round().max(1.0) as i32;
+    let left_near = left_gap <= threshold;
+    let right_near = right_gap <= threshold;
+    let detected_edge = if left_near || right_near {
+        if left_near && right_near {
+            if old_edge == "left" { "left" } else { "right" }
+        } else if left_near {
+            "left"
+        } else {
+            "right"
+        }
+    } else {
+        "free"
+    };
+    let max_x = (work_width - width).max(0.0);
+    let max_y = (work_height - height).max(0.0);
+    let x_offset = ((pos.x - work.position.x) as f64 / scale).clamp(0.0, max_x);
+    let y_offset = ((pos.y - work.position.y) as f64 / scale).clamp(0.0, max_y);
+    let (edge, x, y, height) = match detected_edge {
+        "left" => ("left", 0.0, 0.0, work_height),
+        "right" => ("right", max_x, 0.0, work_height),
+        _ => ("free", x_offset, y_offset, height),
+    };
+    Some(config::WindowPlacement {
+        monitor: monitor_key,
+        edge: edge.to_string(),
+        width,
+        x,
+        y,
+        height,
+    })
+}
+
+fn save_window_placement(placement: config::WindowPlacement) {
+    let mut cfg = AppConfig::load().unwrap_or_else(AppConfig::default_with_uuid);
+    cfg.window = placement;
+    if let Err(e) = cfg.save() {
+        log::warn!("[window] Failed to save window placement: {}", e);
+    }
+}
+
+fn settle_window_placement(win: &tauri::WebviewWindow) {
+    if !win.is_visible().unwrap_or(false) {
         return;
     }
-
-    let start_x = work_area.position.x + work_area.size.width as i32;
-    if let Err(e) = win.set_position(tauri::PhysicalPosition::new(start_x, pos_y)) {
-        log::warn!("[window] Failed to set sidebar start position: {}", e);
+    let old_window = AppConfig::load()
+        .map(|c| c.window)
+        .unwrap_or_default();
+    let was_dragging = WINDOW_DRAG_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed);
+    // Some window managers tile a window to half-screen while it is dragged to
+    // a screen edge. Keep the user's chosen width instead of adopting that
+    // temporary tiling size.
+    let forced_width = if was_dragging {
+        Some(old_window.width)
+    } else {
+        None
+    };
+    let Some(mut placement) = capture_window_placement(win, &old_window.edge, forced_width) else {
+        return;
+    };
+    log::debug!(
+        "[window] settle: dragging={} monitor={} edge={} width={:.0} x={:.0} y={:.0} height={:.0}",
+        was_dragging,
+        placement.monitor,
+        placement.edge,
+        placement.width,
+        placement.x,
+        placement.y,
+        placement.height
+    );
+    if let Some(resolved_monitor) = apply_window_placement(win, &placement, false) {
+        placement.monitor = resolved_monitor;
+        save_window_placement(placement);
     }
-    let _ = win.set_focus();
+}
 
-    let win_clone = win.clone();
+fn restore_window_placement(win: &tauri::WebviewWindow, animate: bool) {
+    let placement = AppConfig::load()
+        .map(|c| c.window)
+        .unwrap_or_default();
+    if apply_window_placement(win, &placement, animate).is_none() {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn select_monitor(app: &tauri::AppHandle, monitor_key: &str) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let mut cfg = AppConfig::load().unwrap_or_else(AppConfig::default_with_uuid);
+    cfg.window.monitor = monitor_key.to_string();
+    if let Some(resolved_monitor) = apply_window_placement(&win, &cfg.window, false) {
+        cfg.window.monitor = resolved_monitor;
+        if let Err(e) = cfg.save() {
+            log::warn!("[window] Failed to save monitor selection: {}", e);
+        }
+    }
+    update_toggle_window_label(app, true);
+}
+
+fn start_window_geometry_worker() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    if WINDOW_GEOMETRY_TX.set(tx).is_err() {
+        return;
+    }
     std::thread::spawn(move || {
-        let steps: i32 = 15;
-        let delay = std::time::Duration::from_millis(16);
-        for i in 0..=steps {
-            let progress = i as f64 / steps as f64;
-            let eased = 1.0 - (1.0 - progress).powi(3);
-            let x = start_x + ((target_x - start_x) as f64 * eased) as i32;
-            let _ = win_clone.set_position(tauri::PhysicalPosition::new(x, pos_y));
-            std::thread::sleep(delay);
+        while rx.recv().is_ok() {
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(
+                    WINDOW_SETTLE_DEBOUNCE_MS,
+                )) {
+                    Ok(()) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            let suppress_until =
+                SUPPRESS_WINDOW_SETTLE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if now_epoch_ms_u64() < suppress_until {
+                continue;
+            }
+            if let Some(app) = APP_HANDLE.get() {
+                if let Some(win) = app.get_webview_window("main") {
+                    settle_window_placement(&win);
+                }
+            }
         }
     });
 }
@@ -1121,7 +1418,7 @@ fn toggle_docked_window(win: &tauri::WebviewWindow) {
     if visible {
         let _ = win.hide();
     } else {
-        dock_window_to_right(win, false);
+        restore_window_placement(win, false);
     }
     info!(
         "[window] toggle done: window_visible={}",
@@ -1180,6 +1477,9 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) {
+                notify_window_geometry_changed();
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 info!("[window] CloseRequested on {} -> hide", window.label());
                 window.hide().ok();
@@ -1202,6 +1502,7 @@ fn main() {
             };
 
             let _ = APP_HANDLE.set(app.handle().clone());
+            start_window_geometry_worker();
             app.manage(DndState(std::sync::atomic::AtomicI64::new(cfg.dnd_until)));
 
             info!("App starting: client={}, server={}, mode={}", cfg.client.name, cfg.server.url, cfg.connection_mode);
@@ -1326,7 +1627,40 @@ fn main() {
             let reconnect_item = MenuItem::with_id(app, "reconnect", &tray_i18n.reconnect, true, None::<&str>)?;
             let separator2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", &tray_i18n.quit, true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&status_item, &unread_item, &separator1, &toggle_item, &reconnect_item, &separator2, &quit_item])?;
+
+            let monitor_submenu = Submenu::new(app, &tray_i18n.monitors, true)?;
+            let mut monitor_items = Vec::new();
+            let mut monitor_keys = Vec::new();
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(monitors) = win.available_monitors() {
+                    for (i, monitor) in monitors.iter().enumerate() {
+                        let key = monitor_id(monitor);
+                        let label = monitor_label(i, monitor);
+                        let item = MenuItem::with_id(
+                            app,
+                            format!("monitor:{}", i),
+                            &label,
+                            true,
+                            None::<&str>,
+                        )?;
+                        monitor_submenu.append(&item)?;
+                        monitor_items.push(item);
+                        monitor_keys.push(key);
+                    }
+                }
+            }
+
+            let menu = Menu::new(app)?;
+            menu.append(&status_item)?;
+            menu.append(&unread_item)?;
+            menu.append(&separator1)?;
+            menu.append(&toggle_item)?;
+            if !monitor_items.is_empty() {
+                menu.append(&monitor_submenu)?;
+            }
+            menu.append(&reconnect_item)?;
+            menu.append(&separator2)?;
+            menu.append(&quit_item)?;
 
             let icon = app
                 .default_window_icon()
@@ -1354,6 +1688,16 @@ fn main() {
                     }
                     "quit" => {
                         app.exit(0);
+                    }
+                    id if id.starts_with("monitor:") => {
+                        if let Ok(index) = id["monitor:".len()..].parse::<usize>() {
+                            let key = app
+                                .try_state::<TrayMenuItems>()
+                                .and_then(|items| items.monitor_keys.get(index).cloned());
+                            if let Some(key) = key {
+                                select_monitor(app, &key);
+                            }
+                        }
                     }
                     _ => {}
                 })
@@ -1387,6 +1731,9 @@ fn main() {
                 reconnect: reconnect_item,
                 separator2,
                 quit: quit_item,
+                _monitor_submenu: monitor_submenu,
+                _monitor_items: monitor_items,
+                monitor_keys,
                 translations: tray_i18n,
                 last_status: std::sync::Mutex::new(initial_status),
                 last_unread: std::sync::Mutex::new(initial_unread),
@@ -1410,9 +1757,12 @@ fn main() {
                 }
             });
 
-            // Position window on the right side of the screen with slide-in animation
+            // Restore saved monitor/edge/width placement (defaults to right edge).
             if let Some(win) = app.get_webview_window("main") {
-                dock_window_to_right(&win, true);
+                if apply_window_placement(&win, &cfg.window, true).is_none() {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
             }
             // The window is visible now, so the tray menu must offer "Hide Window".
             update_toggle_window_label(app.handle(), true);
@@ -1460,6 +1810,7 @@ fn main() {
             export_messages_xml,
             export_messages_json,
             window_minimize,
+            window_start_dragging,
             window_toggle_maximize,
             window_close,
             update_tray_status,

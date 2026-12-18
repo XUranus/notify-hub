@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, type MouseEvent as ReactMouseEvent } from 'react'
 
 interface Props {
   T: Record<string, string>
@@ -38,16 +38,24 @@ export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewM
     return () => document.removeEventListener('mousedown', handler)
   }, [filterOpen, menuOpen])
 
+  const handleTitlebarMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    const target = e.target as HTMLElement
+    if (target.closest('button, a, input, select, textarea, [data-no-drag]')) return
+    e.preventDefault()
+    invoke('window_start_dragging').catch(() => {})
+  }
+
   return (
     <div id="titlebar">
-      <div className="titlebar-left">
+      <div className="titlebar-left" onMouseDown={handleTitlebarMouseDown}>
         {unreadCount > 0 && <span className="titlebar-unread-dot" title={`${unreadCount}`}>{unreadCount > 99 ? '99+' : unreadCount}</span>}
         {dndActive && (
           <span className="titlebar-dnd" title={T.dndActive || 'DND'} style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'2px',marginLeft:'4px'}}>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
           </span>
         )}
-        <span id="connStatus" style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'4px'}}>
+        <span id="connStatus" data-no-drag style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'4px'}}>
           {connStatus.connected ? (
             <span className={`status-indicator mode-${connStatus.mode === 'poll' || connStatus.mode === 'ws' || connStatus.mode === 'sse' ? connStatus.mode : connStatus.text === 'Poll' ? 'poll' : connStatus.text === 'WebSocket' ? 'ws' : 'sse'}`} aria-label={connStatus.text}>
               <span className="status-dot on"></span>

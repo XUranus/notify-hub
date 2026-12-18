@@ -119,6 +119,47 @@ pub struct ClientConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowPlacement {
+    /// Monitor name/identifier; empty means primary/current monitor.
+    #[serde(default)]
+    pub monitor: String,
+    /// Dock edge: "left", "right", or "free".
+    #[serde(default = "default_window_edge")]
+    pub edge: String,
+    /// Logical window width.
+    #[serde(default = "default_window_width")]
+    pub width: f64,
+    /// Logical position/size relative to the monitor work area when edge == "free".
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub height: f64,
+}
+
+impl Default for WindowPlacement {
+    fn default() -> Self {
+        Self {
+            monitor: String::new(),
+            edge: default_window_edge(),
+            width: default_window_width(),
+            x: 0.0,
+            y: 0.0,
+            height: 0.0,
+        }
+    }
+}
+
+fn default_window_edge() -> String {
+    "right".to_string()
+}
+
+fn default_window_width() -> f64 {
+    450.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub server: ServerConfig,
     pub client: ClientConfig,
@@ -142,6 +183,8 @@ pub struct AppConfig {
     /// 0 = DND off, -1 = DND forever (until manually disabled)
     #[serde(default)]
     pub dnd_until: i64,
+    #[serde(default)]
+    pub window: WindowPlacement,
 }
 
 fn default_connection_mode() -> String {
@@ -258,6 +301,7 @@ impl AppConfig {
             log_retention_days: default_log_retention_days(),
             language: default_language(),
             dnd_until: 0,
+            window: WindowPlacement::default(),
         }
     }
 
@@ -274,5 +318,50 @@ impl AppConfig {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         now_ms < self.dnd_until
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_placement_defaults_for_older_config() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [server]
+            url = "http://localhost"
+
+            [client]
+            uuid = "test-uuid"
+            name = "desktop"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.window.monitor, "");
+        assert_eq!(cfg.window.edge, "right");
+        assert_eq!(cfg.window.width, 450.0);
+        assert_eq!(cfg.window.height, 0.0);
+    }
+
+    #[test]
+    fn window_placement_roundtrips() {
+        let mut cfg = AppConfig::default_with_uuid();
+        cfg.window = WindowPlacement {
+            monitor: "HDMI-1".to_string(),
+            edge: "free".to_string(),
+            width: 640.0,
+            x: 120.0,
+            y: 40.0,
+            height: 800.0,
+        };
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.window.monitor, "HDMI-1");
+        assert_eq!(parsed.window.edge, "free");
+        assert_eq!(parsed.window.width, 640.0);
+        assert_eq!(parsed.window.x, 120.0);
+        assert_eq!(parsed.window.y, 40.0);
+        assert_eq!(parsed.window.height, 800.0);
     }
 }

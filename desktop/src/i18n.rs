@@ -57,6 +57,7 @@ pub struct TrayTranslations {
     pub show_window: String,
     pub hide_window: String,
     pub reconnect: String,
+    pub monitors: String,
     pub quit: String,
 }
 
@@ -73,6 +74,7 @@ pub fn tray_translations(locale: &str) -> TrayTranslations {
             show_window: "显示窗口".to_string(),
             hide_window: "隐藏窗口".to_string(),
             reconnect: "重新连接".to_string(),
+            monitors: "选择显示器".to_string(),
             quit: "退出".to_string(),
         },
         "ja" => TrayTranslations {
@@ -86,6 +88,7 @@ pub fn tray_translations(locale: &str) -> TrayTranslations {
             show_window: "ウィンドウを表示".to_string(),
             hide_window: "ウィンドウを隠す".to_string(),
             reconnect: "再接続".to_string(),
+            monitors: "ディスプレイを選択".to_string(),
             quit: "終了".to_string(),
         },
         "ko" => TrayTranslations {
@@ -99,6 +102,7 @@ pub fn tray_translations(locale: &str) -> TrayTranslations {
             show_window: "창 표시".to_string(),
             hide_window: "창 숨기기".to_string(),
             reconnect: "재연결".to_string(),
+            monitors: "모니터 선택".to_string(),
             quit: "종료".to_string(),
         },
         _ => TrayTranslations {
@@ -112,6 +116,7 @@ pub fn tray_translations(locale: &str) -> TrayTranslations {
             show_window: "Show Window".to_string(),
             hide_window: "Hide Window".to_string(),
             reconnect: "Reconnect".to_string(),
+            monitors: "Display".to_string(),
             quit: "Quit".to_string(),
         },
     }
