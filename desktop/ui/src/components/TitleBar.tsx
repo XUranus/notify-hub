@@ -4,6 +4,7 @@ interface Props {
   T: Record<string, string>
   invoke: (cmd: string) => Promise<any>
   connStatus: { text: string; connected: boolean; mode?: string }
+  showConnStatus: boolean
   onCompose: () => void
   onViewToggle: () => void
   viewMode: string
@@ -22,7 +23,7 @@ interface Props {
   dndActive?: boolean
   onToggleDnd: () => void
 }
-export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewMode, onSettings, setErrorDetailOpen, showSearch, onToggleSearch, unreadCount, hasMessages, onMarkAllRead, onClearAll, currentFilter, onSetFilter, detailMsg, topicDetailKey, dndActive, onToggleDnd }: Props) {
+export function TitleBar({ T, invoke, connStatus, showConnStatus, onCompose, onViewToggle, viewMode, onSettings, setErrorDetailOpen, showSearch, onToggleSearch, unreadCount, hasMessages, onMarkAllRead, onClearAll, currentFilter, onSetFilter, detailMsg, topicDetailKey, dndActive, onToggleDnd }: Props) {
   const [filterOpen, setFilterOpen] = useState(false)
   const filterRef = useRef<HTMLDivElement>(null)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -55,6 +56,7 @@ export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewM
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
           </span>
         )}
+        {showConnStatus && (
         <span id="connStatus" data-no-drag style={{fontSize:'0.7857rem',color:'var(--text3)',display:'flex',alignItems:'center',gap:'4px'}}>
           {connStatus.connected ? (
             <span className={`status-indicator mode-${connStatus.mode === 'poll' || connStatus.mode === 'ws' || connStatus.mode === 'sse' ? connStatus.mode : connStatus.text === 'Poll' ? 'poll' : connStatus.text === 'WebSocket' ? 'ws' : 'sse'}`} aria-label={connStatus.text}>
@@ -81,6 +83,7 @@ export function TitleBar({ T, invoke, connStatus, onCompose, onViewToggle, viewM
             </span>
           )}
         </span>
+        )}
       </div>
       <div className="titlebar-controls">
         <button className="titlebar-btn" title={T.composeTitle} onClick={onCompose}>

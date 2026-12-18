@@ -447,7 +447,7 @@ struct TrayMenuItems {
     translations: crate::i18n::TrayTranslations,
     last_status: std::sync::Mutex<String>,
     last_unread: std::sync::Mutex<String>,
-    last_connected: std::sync::Mutex<Option<bool>>,
+    last_reconnect_visible: std::sync::Mutex<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -563,7 +563,10 @@ fn set_connection_mode(
 }
 
 #[tauri::command]
-fn logout(state: tauri::State<'_, Arc<Mutex<PollState>>>) -> Result<(), String> {
+fn logout(
+    state: tauri::State<'_, Arc<Mutex<PollState>>>,
+    tray_items: tauri::State<'_, TrayMenuItems>,
+) -> Result<(), String> {
     log::info!("[cmd] Logout");
     // Stop polling
     {
@@ -579,6 +582,12 @@ fn logout(state: tauri::State<'_, Arc<Mutex<PollState>>>) -> Result<(), String> 
         cfg.server.username = String::new();
         cfg.server.password = String::new();
         cfg.save()?;
+    }
+    let mut last_visible = tray_items.last_reconnect_visible.lock().unwrap_or_else(|e| e.into_inner());
+    if *last_visible {
+        *last_visible = false;
+        drop(last_visible);
+        set_tray_reconnect_visible(&tray_items, false);
     }
     Ok(())
 }
@@ -821,11 +830,12 @@ fn update_tray_status(tray_items: tauri::State<'_, TrayMenuItems>, connected: bo
             let _ = tray_items.status.set_text(&text);
         }
     }
-    let mut last_connected = tray_items.last_connected.lock().unwrap_or_else(|e| e.into_inner());
-    if *last_connected != Some(connected) {
-        *last_connected = Some(connected);
-        drop(last_connected);
-        set_tray_reconnect_visible(&tray_items, !connected);
+    let show_reconnect = !connected && error.is_some();
+    let mut last_visible = tray_items.last_reconnect_visible.lock().unwrap_or_else(|e| e.into_inner());
+    if *last_visible != show_reconnect {
+        *last_visible = show_reconnect;
+        drop(last_visible);
+        set_tray_reconnect_visible(&tray_items, show_reconnect);
     }
 }
 
@@ -1737,7 +1747,6 @@ fn main() {
             if !monitor_items.is_empty() {
                 menu.append(&monitor_submenu)?;
             }
-            menu.append(&reconnect_item)?;
             menu.append(&separator2)?;
             menu.append(&quit_item)?;
 
@@ -1816,7 +1825,7 @@ fn main() {
                 translations: tray_i18n,
                 last_status: std::sync::Mutex::new(initial_status),
                 last_unread: std::sync::Mutex::new(initial_unread),
-                last_connected: std::sync::Mutex::new(Some(false)),
+                last_reconnect_visible: std::sync::Mutex::new(false),
             });
 
             // Register global shortcut: Win+Space to toggle window

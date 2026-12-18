@@ -1,6 +1,9 @@
 const I18N: Record<string, Record<string, string>> = {
   en: {
     serverConfig: 'Server Configuration',
+    loginSubtitle: 'Self-hosted notification client',
+    loginTitle: 'Sign in to your server',
+    password: 'Password',
     clientInfo: 'Client Info',
     system: 'System',
     os: 'OS',
@@ -193,6 +196,9 @@ const I18N: Record<string, Record<string, string>> = {
   },
   zh: {
     serverConfig: '服务器配置',
+    loginSubtitle: '自托管通知客户端',
+    loginTitle: '登录到服务器',
+    password: '密码',
     clientInfo: '客户端信息',
     system: '系统',
     os: '系统',
@@ -385,6 +391,9 @@ const I18N: Record<string, Record<string, string>> = {
   },
   ja: {
     serverConfig: 'サーバー設定',
+    loginSubtitle: 'セルフホスト型通知クライアント',
+    loginTitle: 'サーバーにログイン',
+    password: 'パスワード',
     clientInfo: 'クライアント情報',
     system: 'システム',
     os: 'OS',
@@ -575,6 +584,9 @@ const I18N: Record<string, Record<string, string>> = {
   },
   ko: {
     serverConfig: '서버 설정',
+    loginSubtitle: '셀프 호스팅 알림 클라이언트',
+    loginTitle: '서버에 로그인',
+    password: '비밀번호',
     clientInfo: '클라이언트 정보',
     system: '시스템',
     os: 'OS',

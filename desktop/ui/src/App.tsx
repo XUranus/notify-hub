@@ -19,6 +19,7 @@ export default function App() {
         T={app.T}
         invoke={app.invoke}
         connStatus={app.connStatus}
+        showConnStatus={app.currentView === 'dashboard'}
         onCompose={() => app.setComposeOpen(true)}
         onViewToggle={app.toggleViewMode}
         viewMode={app.viewMode}

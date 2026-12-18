@@ -1,5 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { DEFAULT_SERVER_URL } from '../lib/constants'
+import { invoke } from '../lib/tauri'
+import logoUrl from '../assets/logo.png'
 
 interface Props {
   T: Record<string, string>
@@ -8,34 +10,20 @@ interface Props {
 }
 
 export function ConnectView({ T, onConnect, showToast }: Props) {
-  const [url, setUrl] = useState(() => {
-    // Try localStorage first, then config file
-    const saved = localStorage.getItem('serverUrl')
-    if (saved) return saved
-    // Fallback: read from config file via Tauri
-    try {
-      const invoke = window.__TAURI_INTERNALS__.invoke
-      invoke('get_config').then((cfg: any) => {
-        if (cfg?.server?.url) setUrl(cfg.server.url)
-      })
-    } catch {}
-    return ''
-  })
-  const [username, setUsername] = useState(() => {
-    // Try localStorage first, then config file
-    const saved = localStorage.getItem('username')
-    if (saved) return saved
-    // Fallback: read from config file via Tauri
-    try {
-      const invoke = window.__TAURI_INTERNALS__.invoke
-      invoke('get_config').then((cfg: any) => {
-        if (cfg?.server?.username) setUsername(cfg.server.username)
-      })
-    } catch {}
-    return ''
-  })
+  const initialUrl = localStorage.getItem('serverUrl') || ''
+  const initialUsername = localStorage.getItem('username') || ''
+  const [url, setUrl] = useState(initialUrl)
+  const [username, setUsername] = useState(initialUsername)
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    if (initialUrl && initialUsername) return
+    invoke('get_config').then((cfg: any) => {
+      if (!initialUrl && cfg?.server?.url) setUrl(cfg.server.url)
+      if (!initialUsername && cfg?.server?.username) setUsername(cfg.server.username)
+    }).catch(() => {})
+  }, [])
 
   const handleConnect = async () => {
     if (loading || !url.trim() || !username.trim()) return
@@ -46,33 +34,63 @@ export function ConnectView({ T, onConnect, showToast }: Props) {
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') handleConnect()
+    if (e.key === 'Enter' && !loading) handleConnect()
   }
 
   return (
     <div className="view active view-enter" id="viewConnect">
-      <div className="header">
-        <div className="header-left">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
-          <h1>NotifyHub Client</h1>
-        </div>
-      </div>
-      <div className="card">
-        <div className="card-header">
-          <div className="card-header-left">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg>
-            <h2 id="t-server-config">{T.serverConfig}</h2>
+      <div className="login-shell">
+        <div className="login-brand">
+          <div className="login-logo-shell">
+            <img src={logoUrl} alt="NotifyHub" className="login-logo" />
+          </div>
+          <div className="login-brand-copy">
+            <h1>NotifyHub</h1>
+            <p>{T.loginSubtitle || 'Self-hosted notification client'}</p>
           </div>
         </div>
-        <div className="card-body">
-          <div className="field"><label htmlFor="c-url">URL</label><input type="text" id="c-url" placeholder={DEFAULT_SERVER_URL} value={url} onChange={e => setUrl(e.target.value)} onKeyDown={handleKeyDown} /></div>
-          <div className="field"><label htmlFor="c-username" id="t-username-label">{T.username}</label><input type="text" id="c-username" placeholder="admin@example.com" value={username} onChange={e => setUsername(e.target.value)} onKeyDown={handleKeyDown} /></div>
-          <div className="field"><label htmlFor="c-password" id="t-password-label">Password</label><input type="password" id="c-password" value={password} onChange={e => setPassword(e.target.value)} onKeyDown={handleKeyDown} /></div>
-          <button className="btn-primary" id="connectBtn" onClick={handleConnect} disabled={loading}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+
+        <div className={`login-card ${loading ? 'is-loading' : ''}`} aria-busy={loading}>
+          <div className={`login-progress ${loading ? 'active' : ''}`} aria-hidden="true"><span /></div>
+          <div className="login-card-head">
+            <h2 id="t-server-config">{T.loginTitle || T.serverConfig}</h2>
+          </div>
+
+          <div className="login-form">
+            <div className="login-field">
+              <label htmlFor="c-url">URL</label>
+              <div className="login-input-wrap">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>
+                <input type="url" id="c-url" placeholder={DEFAULT_SERVER_URL} value={url} onChange={e => setUrl(e.target.value)} onKeyDown={handleKeyDown} disabled={loading} autoComplete="url" spellCheck={false} />
+              </div>
+            </div>
+            <div className="login-field">
+              <label htmlFor="c-username" id="t-username-label">{T.username}</label>
+              <div className="login-input-wrap">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+                <input type="text" id="c-username" placeholder="admin@example.com" value={username} onChange={e => setUsername(e.target.value)} onKeyDown={handleKeyDown} disabled={loading} autoComplete="username" spellCheck={false} />
+              </div>
+            </div>
+            <div className="login-field">
+              <label htmlFor="c-password" id="t-password-label">{T.password || 'Password'}</label>
+              <div className="login-input-wrap">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+                <input type="password" id="c-password" value={password} onChange={e => setPassword(e.target.value)} onKeyDown={handleKeyDown} disabled={loading} autoComplete="current-password" />
+              </div>
+            </div>
+          </div>
+
+          <button className={`btn-primary login-submit ${loading ? 'is-loading' : ''}`} id="connectBtn" onClick={handleConnect} disabled={loading}>
+            {loading ? (
+              <span className="login-spinner" aria-hidden="true" />
+            ) : (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            )}
             <span id="t-connect-btn">{loading ? T.connecting : T.connectBtn}</span>
           </button>
-          <div className="status" id="connectStatus" style={{marginTop:'10px',fontSize:'0.9286rem'}}></div>
+          <div className="login-status" id="connectStatus" role="status" aria-live="polite">
+            {loading ? T.connecting : ''}
+          </div>
         </div>
       </div>
     </div>
