@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo, memo } from 'react'
 import { api } from '../lib/tauri'
 import { LANGUAGES } from '../lib/i18n'
 
@@ -16,11 +16,27 @@ function shortenPath(p: string): string {
   return p
 }
 
+const FontOptions = memo(function FontOptions({ fontFamilies, systemFonts }: {
+  fontFamilies: { label: string; value: string }[]
+  systemFonts: string[]
+}) {
+  return (
+    <>
+      {fontFamilies.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
+      {systemFonts.length > 0 && <option disabled>──────────</option>}
+      {systemFonts.map((f) => <option key={f} value={`"${f}"`}>{f}</option>)}
+    </>
+  )
+})
+
+type SettingsTab = 'server' | 'settings' | 'data' | 'about'
+
 interface Props { app: any }
 
 export function SettingsModal({ app }: Props) {
   const { T, lang, setLang, theme, setTheme, colorScheme, setColorScheme, colorSchemes, fontSize, fontFamily, setFontSize, setFontFamily, fontSizes, fontFamilies, showToast, invoke } = app
-  const [tab, setTab] = useState('server')
+  const [tab, setTab] = useState<SettingsTab>('server')
+  const [visitedTabs, setVisitedTabs] = useState<Record<SettingsTab, boolean>>({ server: true, settings: false, data: false, about: false })
   const [cfg, setCfg] = useState<any>(null)
   const [sysInfo, setSysInfo] = useState<any>(null)
   const [appInfo, setAppInfo] = useState<any>(null)
@@ -33,21 +49,61 @@ export function SettingsModal({ app }: Props) {
   const [logRetention, setLogRetention] = useState(30)
   const [logFilePath, setLogFilePath] = useState('')
   const [systemFonts, setSystemFonts] = useState<string[]>([])
+  const [fontsLoaded, setFontsLoaded] = useState(false)
   const [dndUntil, setDndUntil] = useState(0)
 
-  const loadSystemTab = useCallback(async () => {
-    try { const c = await invoke('get_config'); if (c) { setCfg(c); setClientName(c.client.name) } } catch {}
-    try { setSysInfo(await invoke('get_system_info')) } catch {}
-    try { setAppInfo(await invoke('get_app_info')) } catch {}
-    try { setAutostart(await invoke('get_autostart')) } catch {}
-    try { const c = await invoke('get_config'); if (c) setAutoDownload(!!c.auto_download_images) } catch {}
-    try { const m = await invoke('get_connection_mode'); setConnectionMode(m || 'sse') } catch {}
-    try { const ls = await invoke('get_log_settings'); if (ls) { setLogLevel(ls.level || 'info'); setLogRetention(ls.retentionDays || 30); setLogFilePath(ls.logPath || '') } } catch {}
-    try { const fonts = await api.getSystemFonts(); setSystemFonts(fonts || []) } catch {}
-    try { setDndUntil(await invoke('get_dnd')) } catch {}
+  const loadSettings = useCallback(async () => {
+    try {
+      const snapshot = await invoke('get_settings_snapshot')
+      if (!snapshot) return
+      if (snapshot.config) {
+        setCfg(snapshot.config)
+        setClientName(snapshot.config.client?.name || '')
+        setAutostart(!!snapshot.config.autostart)
+        setAutoDownload(!!snapshot.config.auto_download_images)
+      }
+      if (snapshot.system_info) setSysInfo(snapshot.system_info)
+      if (snapshot.app_info) setAppInfo(snapshot.app_info)
+      setConnectionMode(snapshot.connection_mode || snapshot.config?.connection_mode || 'sse')
+      const ls = snapshot.log_settings
+      if (ls) {
+        setLogLevel(ls.level || 'info')
+        setLogRetention(ls.retentionDays || 30)
+        setLogFilePath(ls.logPath || '')
+      }
+      setDndUntil(snapshot.dnd_until ?? snapshot.config?.dnd_until ?? 0)
+    } catch {}
   }, [invoke])
 
-  useEffect(() => { if (app.settingsOpen) loadSystemTab() }, [app.settingsOpen, loadSystemTab])
+  useEffect(() => { if (app.settingsOpen) loadSettings() }, [app.settingsOpen, loadSettings])
+
+  useEffect(() => {
+    if (!app.settingsOpen) {
+      setVisitedTabs({ server: tab === 'server', settings: tab === 'settings', data: tab === 'data', about: tab === 'about' })
+    }
+  }, [app.settingsOpen, tab])
+
+  useEffect(() => {
+    if (!app.settingsOpen || tab !== 'settings' || fontsLoaded) return
+    let cancelled = false
+    api.getSystemFonts()
+      .then(fonts => {
+        if (!cancelled) { setSystemFonts(fonts || []); setFontsLoaded(true) }
+      })
+      .catch(() => { if (!cancelled) setFontsLoaded(true) })
+    return () => { cancelled = true }
+  }, [app.settingsOpen, tab, fontsLoaded])
+
+  const flaggedCount = useMemo(
+    () => app.allMessages.reduce((count: number, m: any) => count + (m.flagged ? 1 : 0), 0),
+    [app.allMessages],
+  )
+
+  const selectTab = (next: SettingsTab) => {
+    if (next === tab) return
+    setTab(next)
+    setVisitedTabs(prev => (prev[next] ? prev : { ...prev, [next]: true }))
+  }
 
   if (!app.settingsOpen) return null
 
@@ -119,7 +175,7 @@ export function SettingsModal({ app }: Props) {
 
   return (
     <div className="modal-overlay open" id="configModal" onClick={() => app.setSettingsOpen(false)}>
-      <div className="modal" onClick={e => e.stopPropagation()}>
+      <div className="modal settings-modal" onClick={e => e.stopPropagation()}>
         <div className="modal-header">
           <h3 id="t-edit-config">{T.settings}</h3>
           <button className="modal-close" id="modalCloseBtn" onClick={() => app.setSettingsOpen(false)}>
@@ -127,15 +183,15 @@ export function SettingsModal({ app }: Props) {
           </button>
         </div>
         <div className="tabs">
-          <button className={`tab ${tab === 'server' ? 'active' : ''}`} onClick={() => setTab('server')}>{T.tabServer}</button>
-          <button className={`tab ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>{T.tabSettings || 'Settings'}</button>
-          <button className={`tab ${tab === 'data' ? 'active' : ''}`} onClick={() => setTab('data')}>{T.tabData}</button>
-          <button className={`tab ${tab === 'about' ? 'active' : ''}`} onClick={() => setTab('about')}>{T.about}</button>
+          <button className={`tab ${tab === 'server' ? 'active' : ''}`} onClick={() => selectTab('server')}>{T.tabServer}</button>
+          <button className={`tab ${tab === 'settings' ? 'active' : ''}`} onClick={() => selectTab('settings')}>{T.tabSettings || 'Settings'}</button>
+          <button className={`tab ${tab === 'data' ? 'active' : ''}`} onClick={() => selectTab('data')}>{T.tabData}</button>
+          <button className={`tab ${tab === 'about' ? 'active' : ''}`} onClick={() => selectTab('about')}>{T.about}</button>
         </div>
 
         {/* ── Server Tab ── */}
-        {tab === 'server' && (
-          <div className="tab-pane active">
+        {visitedTabs.server && (
+          <div className={`tab-pane ${tab === 'server' ? 'active' : ''}`}>
             <div className="modal-body">
               <div className="info-list">
                 <div className="info-row"><span className="info-label">URL</span><span className="info-value mono">{cfg?.server?.url || '—'}</span></div>
@@ -185,8 +241,8 @@ export function SettingsModal({ app }: Props) {
         )}
 
         {/* ── Settings Tab ── */}
-        {tab === 'settings' && (
-          <div className="tab-pane active">
+        {visitedTabs.settings && (
+          <div className={`tab-pane ${tab === 'settings' ? 'active' : ''}`}>
             <div className="modal-body">
               <div className="detail-section-title" style={{ marginBottom: '10px' }}>{T.behavior || 'Behavior'}</div>
               <div className="autostart-row">
@@ -253,9 +309,7 @@ export function SettingsModal({ app }: Props) {
               <div className="appearance-row">
                 <label className="appearance-label">{T.fontFamily || 'Font'}</label>
                 <select className="appearance-select" value={fontFamily} onChange={e => setFontFamily(e.target.value)}>
-                  {fontFamilies.map((f: any) => <option key={f.value} value={f.value} style={{ fontFamily: f.value || undefined }}>{f.label}</option>)}
-                  {systemFonts.length > 0 && <option disabled>──────────</option>}
-                  {systemFonts.map((f: string) => <option key={f} value={`"${f}"`} style={{ fontFamily: `"${f}"` }}>{f}</option>)}
+                  <FontOptions fontFamilies={fontFamilies} systemFonts={systemFonts} />
                 </select>
               </div>
 
@@ -289,28 +343,79 @@ export function SettingsModal({ app }: Props) {
         )}
 
         {/* ── Data Tab ── */}
-        {tab === 'data' && (
-          <div className="tab-pane active">
+        {visitedTabs.data && (
+          <div className={`tab-pane ${tab === 'data' ? 'active' : ''}`}>
             <div className="modal-body">
-              <div style={{ marginBottom: '16px' }}>
-                <div className="detail-section-title" style={{ marginBottom: '10px' }}>{T.backupRestore}</div>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <button className="btn-primary" style={{ flex: 1, minWidth: '120px' }} onClick={handleBackup}>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                    <span>{T.backup}</span>
-                  </button>
-                  <button className="btn-primary" style={{ flex: 1, minWidth: '120px', background: 'var(--success)' }} onClick={handleRestore}>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                    <span>{T.restore}</span>
-                  </button>
+              <div className="data-tab">
+                <div className="data-summary">
+                  <div className="data-stat">
+                    <span className="data-stat-value">{app.allMessages.length}</span>
+                    <span className="data-stat-label">{T.messages}</span>
+                  </div>
+                  <div className="data-stat">
+                    <span className="data-stat-value">{app.unreadCount}</span>
+                    <span className="data-stat-label">{T.filterUnread}</span>
+                  </div>
+                  <div className="data-stat">
+                    <span className="data-stat-value">{flaggedCount}</span>
+                    <span className="data-stat-label">{T.filterFlagged}</span>
+                  </div>
                 </div>
-              </div>
-              <div>
-                <div className="detail-section-title" style={{ marginBottom: '10px' }}>{T.export}</div>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  {(['csv', 'xml', 'json'] as const).map(fmt => (
-                    <button key={fmt} className="btn-cancel" style={{ flex: 1, minWidth: '80px' }} onClick={() => handleExport(fmt)}>{fmt.toUpperCase()}</button>
-                  ))}
+
+                <div className="data-section-card">
+                  <div className="data-section-head">
+                    <div className="data-section-icon">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+                    </div>
+                    <div className="data-section-copy">
+                      <div className="data-section-title">{T.backupRestore}</div>
+                      <div className="data-section-desc">{T.backupRestoreDesc}</div>
+                    </div>
+                  </div>
+                  <div className="data-action-grid">
+                    <button type="button" className="data-action-btn accent" onClick={handleBackup}>
+                      <span className="data-action-icon">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                      </span>
+                      <span className="data-action-copy">
+                        <span className="data-action-title">{T.backup}</span>
+                        <span className="data-action-sub">JSON</span>
+                      </span>
+                    </button>
+                    <button type="button" className="data-action-btn success" onClick={handleRestore}>
+                      <span className="data-action-icon">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                      </span>
+                      <span className="data-action-copy">
+                        <span className="data-action-title">{T.restore}</span>
+                        <span className="data-action-sub">JSON</span>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="data-section-card">
+                  <div className="data-section-head">
+                    <div className="data-section-icon export">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>
+                    </div>
+                    <div className="data-section-copy">
+                      <div className="data-section-title">{T.export}</div>
+                      <div className="data-section-desc">{T.exportDesc}</div>
+                    </div>
+                  </div>
+                  <div className="data-export-grid">
+                    {([
+                      ['csv', T.exportCsvDesc],
+                      ['xml', T.exportXmlDesc],
+                      ['json', T.exportJsonDesc],
+                    ] as const).map(([fmt, desc]) => (
+                      <button key={fmt} type="button" className="data-export-btn" onClick={() => handleExport(fmt)}>
+                        <span className="data-export-badge">{fmt.toUpperCase()}</span>
+                        <span className="data-export-desc">{desc}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>
@@ -318,8 +423,8 @@ export function SettingsModal({ app }: Props) {
         )}
 
         {/* ── About Tab ── */}
-        {tab === 'about' && (
-          <div className="tab-pane active">
+        {visitedTabs.about && (
+          <div className={`tab-pane ${tab === 'about' ? 'active' : ''}`}>
             <div className="modal-body">
               <div className="info-list">
                 <div className="info-row"><span className="info-label">UUID</span><span className="info-value mono" style={{ cursor: 'pointer', fontWeight: 600 }} onClick={() => { navigator.clipboard.writeText(cfg?.client?.uuid || ''); showToast(T.copied, 'success') }}>{cfg?.client?.uuid || '—'}</span></div>
@@ -334,9 +439,9 @@ export function SettingsModal({ app }: Props) {
               </div>
               <hr className="section-divider" />
               <div className="info-list">
-                <a className="info-row" href="https://github.com/XUranus/NotifyHub" target="_blank" style={{ cursor: 'pointer', textDecoration: 'none', color: 'inherit' }}><span className="info-label">{T.aboutGithub}</span><span className="info-value" style={{ color: 'var(--accent)' }}>github.com/XUranus/NotifyHub</span></a>
-                <a className="info-row" href="https://xuranus.github.com/notify-hub" target="_blank" style={{ cursor: 'pointer', textDecoration: 'none', color: 'inherit' }}><span className="info-label">{T.aboutDocs}</span><span className="info-value" style={{ color: 'var(--accent)' }}>xuranus.github.com/notify-hub</span></a>
-                <a className="info-row" href="mailto:xuranus@foxmail.com" style={{ cursor: 'pointer', textDecoration: 'none', color: 'inherit' }}><span className="info-label">{T.aboutEmail}</span><span className="info-value" style={{ color: 'var(--accent)' }}>xuranus@foxmail.com</span></a>
+                <button type="button" className="info-row link-row" onClick={() => invoke('open_external', { url: 'https://github.com/XUranus/notify-hub' }).catch((err: any) => showToast(`${T.error}: ${err}`, 'error'))}><span className="info-label">{T.aboutGithub}</span><span className="info-value" style={{ color: 'var(--accent)' }}>github.com/XUranus/notify-hub</span></button>
+                <button type="button" className="info-row link-row" onClick={() => invoke('open_external', { url: 'https://xuranus.github.io/notify-hub' }).catch((err: any) => showToast(`${T.error}: ${err}`, 'error'))}><span className="info-label">{T.aboutDocs}</span><span className="info-value" style={{ color: 'var(--accent)' }}>xuranus.github.io/notify-hub</span></button>
+                <button type="button" className="info-row link-row" onClick={() => invoke('open_external', { url: 'mailto:xuranus@foxmail.com' }).catch((err: any) => showToast(`${T.error}: ${err}`, 'error'))}><span className="info-label">{T.aboutEmail}</span><span className="info-value" style={{ color: 'var(--accent)' }}>xuranus@foxmail.com</span></button>
               </div>
             </div>
           </div>

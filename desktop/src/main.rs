@@ -70,24 +70,28 @@ struct PublicAppConfig {
     dnd_until: i64,
 }
 
-#[tauri::command]
-fn get_config() -> Option<PublicAppConfig> {
-    AppConfig::load().map(|cfg| PublicAppConfig {
+fn public_config_from(cfg: &AppConfig) -> PublicAppConfig {
+    PublicAppConfig {
         server: PublicServerConfig {
-            url: cfg.server.url,
-            username: cfg.server.username,
+            url: cfg.server.url.clone(),
+            username: cfg.server.username.clone(),
             has_password: !cfg.server.password.is_empty(),
             has_jwt: !cfg.server.jwt.is_empty(),
         },
-        client: cfg.client,
+        client: cfg.client.clone(),
         autostart: cfg.autostart,
         auto_download_images: cfg.auto_download_images,
-        connection_mode: cfg.connection_mode,
-        log_level: cfg.log_level,
+        connection_mode: cfg.connection_mode.clone(),
+        log_level: cfg.log_level.clone(),
         log_retention_days: cfg.log_retention_days,
-        language: cfg.language,
+        language: cfg.language.clone(),
         dnd_until: cfg.dnd_until,
-    })
+    }
+}
+
+#[tauri::command]
+fn get_config() -> Option<PublicAppConfig> {
+    AppConfig::load().map(|cfg| public_config_from(&cfg))
 }
 
 #[tauri::command]
@@ -143,8 +147,7 @@ fn get_poll_state(state: tauri::State<'_, Arc<Mutex<PollState>>>) -> PollStateSn
     }
 }
 
-#[tauri::command]
-fn get_system_info() -> SystemInfo {
+fn build_system_info() -> SystemInfo {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let desktop_env = detect_desktop_env();
@@ -156,7 +159,11 @@ fn get_system_info() -> SystemInfo {
 }
 
 #[tauri::command]
-fn get_app_info() -> AppInfo {
+fn get_system_info() -> SystemInfo {
+    build_system_info()
+}
+
+fn build_app_info() -> AppInfo {
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         config_path: AppConfig::config_path().to_string_lossy().to_string(),
@@ -170,7 +177,13 @@ fn get_app_info() -> AppInfo {
 }
 
 #[tauri::command]
-fn get_system_fonts() -> Vec<String> {
+fn get_app_info() -> AppInfo {
+    build_app_info()
+}
+
+static SYSTEM_FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+fn list_system_fonts() -> Vec<String> {
     use std::process::Command;
     // fc-list : family lists unique font family names
     let output = Command::new("fc-list")
@@ -189,6 +202,18 @@ fn get_system_fonts() -> Vec<String> {
         .collect();
     fonts.sort();
     fonts.dedup();
+    fonts
+}
+
+#[tauri::command]
+async fn get_system_fonts() -> Vec<String> {
+    if let Some(fonts) = SYSTEM_FONTS.get() {
+        return fonts.clone();
+    }
+    let fonts = tokio::task::spawn_blocking(list_system_fonts)
+        .await
+        .unwrap_or_default();
+    let _ = SYSTEM_FONTS.set(fonts.clone());
     fonts
 }
 
@@ -741,6 +766,21 @@ fn window_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let allowed = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("mailto:");
+    if !allowed {
+        return Err("Unsupported URL scheme".to_string());
+    }
+    log::info!("[cmd] Open external URL: {}", url);
+    open::that(&url).map_err(|e| {
+        log::error!("[cmd] Failed to open external URL: {}", e);
+        e.to_string()
+    })
+}
+
 fn set_tray_reconnect_visible(tray_items: &TrayMenuItems, visible: bool) {
     let _ = tray_items.menu.remove(&tray_items.reconnect);
     if visible {
@@ -805,16 +845,55 @@ fn update_tray_unread(tray_items: tauri::State<'_, TrayMenuItems>, count: usize)
     let _ = tray_items.unread.set_text(&text);
 }
 
-// ── Log Settings Commands ──
+// ── Settings / Log Settings Commands ──
 
-#[tauri::command]
-fn get_log_settings(_store: tauri::State<'_, Arc<MessageStore>>) -> serde_json::Value {
-    let cfg = AppConfig::load().unwrap_or_else(|| AppConfig::default_with_uuid());
+fn log_settings_json(cfg: &AppConfig) -> serde_json::Value {
     serde_json::json!({
         "level": cfg.log_level,
         "retentionDays": cfg.log_retention_days,
         "logPath": logging::today_log_path().to_string_lossy().to_string(),
     })
+}
+
+#[tauri::command]
+fn get_log_settings(_store: tauri::State<'_, Arc<MessageStore>>) -> serde_json::Value {
+    let cfg = AppConfig::load().unwrap_or_else(|| AppConfig::default_with_uuid());
+    log_settings_json(&cfg)
+}
+
+#[derive(serde::Serialize)]
+struct SettingsSnapshot {
+    config: Option<PublicAppConfig>,
+    system_info: SystemInfo,
+    app_info: AppInfo,
+    connection_mode: String,
+    log_settings: serde_json::Value,
+    dnd_until: i64,
+}
+
+#[tauri::command]
+fn get_settings_snapshot(
+    poll_state: tauri::State<'_, Arc<Mutex<PollState>>>,
+    dnd: tauri::State<'_, DndState>,
+) -> SettingsSnapshot {
+    let cfg = AppConfig::load();
+    let connection_mode = {
+        let s = lock_mutex(&poll_state);
+        s.mode.clone()
+    };
+    let dnd_until = dnd.0.load(std::sync::atomic::Ordering::Relaxed);
+    let log_settings = match cfg.as_ref() {
+        Some(c) => log_settings_json(c),
+        None => log_settings_json(&AppConfig::default_with_uuid()),
+    };
+    SettingsSnapshot {
+        config: cfg.as_ref().map(public_config_from),
+        system_info: build_system_info(),
+        app_info: build_app_info(),
+        connection_mode,
+        log_settings,
+        dnd_until,
+    }
 }
 
 #[tauri::command]
@@ -1771,6 +1850,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_settings_snapshot,
             save_server_config,
             set_auto_download_images,
             upload_attachment,
@@ -1813,6 +1893,7 @@ fn main() {
             window_start_dragging,
             window_toggle_maximize,
             window_close,
+            open_external,
             update_tray_status,
             update_tray_unread,
             get_log_settings,

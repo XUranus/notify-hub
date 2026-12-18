@@ -42,6 +42,13 @@ interface MessageSnapshot {
 const MSG_HEIGHT = 72
 const BASE_FONT_SIZE = 14
 const COLOR_SCHEMES = ['purple', 'blue', 'teal', 'green', 'orange', 'rose']
+const FONT_SIZES = ['12', '13', '14', '15', '16', '18', '20']
+const FONT_FAMILIES = [
+  { label: 'System', value: '' },
+  { label: 'Sans-serif', value: 'system-ui, -apple-system, sans-serif' },
+  { label: 'Serif', value: 'Georgia, "Times New Roman", serif' },
+  { label: 'Monospace', value: '"SF Mono", "Fira Code", "Cascadia Code", monospace' },
+]
 
 export function useApp() {
   // ── i18n ──
@@ -74,13 +81,6 @@ export function useApp() {
   useEffect(() => { setTheme(theme); setColorScheme(colorScheme) }, [])
 
   // ── Font Settings ──
-  const FONT_SIZES = ['12', '13', '14', '15', '16', '18', '20']
-  const FONT_FAMILIES = [
-    { label: 'System', value: '' },
-    { label: 'Sans-serif', value: 'system-ui, -apple-system, sans-serif' },
-    { label: 'Serif', value: 'Georgia, "Times New Roman", serif' },
-    { label: 'Monospace', value: '"SF Mono", "Fira Code", "Cascadia Code", monospace' },
-  ]
   const [fontSize, setFontSizeState] = useState<string>(() => localStorage.getItem('nh_font_size') || '14')
   const [fontFamily, setFontFamilyState] = useState<string>(() => localStorage.getItem('nh_font_family') || '')
   // rem values resolve against the root font-size, which applyFont sets to
